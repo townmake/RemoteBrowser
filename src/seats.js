@@ -1,0 +1,413 @@
+import { randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { CDP_BASE_URL } from "./chrome.js";
+import { closeTab, minimizeWindow, openTab, watchPageTargets, activateTab } from "./cdpClient.js";
+import { findUser, getSeatIds, verifyPassword } from "./dataStore.js";
+import { getNewTabUrl } from "./profileUi.js";
+import { clearChoosersForOwner } from "./fileChooser.js";
+import { isExtensionPopupUrl } from "./extensions.js";
+import { openExtensionPopup, targetUrl } from "./extensionPopup.js";
+
+export const SESSION_COOKIE = "br_session";
+export const SEAT_IDLE_CLOSE = 4003;
+export const seatEvents = new EventEmitter();
+
+const IDLE_MS = Math.max(0, Number(process.env.SEAT_IDLE_MS || 30 * 60 * 1000));
+
+const sessions = new Map();
+const seatToTab = new Map();
+const ownedBySeat = new Map();
+const seatToWs = new Map();
+const lastActivity = new Map();
+const pendingExtPopup = new Map();
+const seatPopup = new Map();
+let keeperId = null;
+
+async function listPages() {
+  const res = await fetch(`${CDP_BASE_URL}/json/list`);
+  const targets = await res.json();
+  return targets.filter(
+    (t) => t.type === "page" && !t.url.startsWith("chrome://") && !t.url.startsWith("chrome-untrusted://"),
+  );
+}
+
+function ownedSet(seatId) {
+  if (!ownedBySeat.has(seatId)) ownedBySeat.set(seatId, new Set());
+  return ownedBySeat.get(seatId);
+}
+
+export function isKeeperTab(targetId) {
+  return Boolean(targetId) && targetId === keeperId;
+}
+
+export function findSeatOwning(targetId) {
+  if (!targetId || targetId === keeperId) return null;
+  for (const [seatId, owned] of ownedBySeat) {
+    if (owned.has(targetId)) return seatId;
+  }
+  return null;
+}
+
+export function seatOwnsTab(seatId, tabId) {
+  return ownedSet(seatId).has(tabId);
+}
+
+export async function listSeatTabs(seatId) {
+  const owned = ownedSet(seatId);
+  const pages = await listPages();
+  return pages
+    .filter((p) => owned.has(p.id) && p.id !== keeperId && !isExtensionPopupUrl(p.url))
+    .map((p) => ({ id: p.id, title: p.title || p.url, url: p.url }));
+}
+
+function emitSeatTabs(seatId) {
+  seatEvents.emit("tabs-changed", { seatId });
+}
+
+export function adoptOpenedTarget(targetInfo) {
+  const targetId = targetInfo.targetId;
+  if (!targetId || targetId === keeperId) return false;
+  const url = targetInfo.url || "";
+  const now = Date.now();
+  for (const [seatId, pending] of pendingExtPopup) {
+    if (now - pending.at > 8000) {
+      pendingExtPopup.delete(seatId);
+      continue;
+    }
+    const match =
+      (pending.popupUrl && (url === pending.popupUrl || url.startsWith(pending.popupUrl))) ||
+      (pending.chromeId && url.startsWith(`chrome-extension://${pending.chromeId}/`) && isExtensionPopupUrl(url));
+    if (!match) continue;
+    pendingExtPopup.delete(seatId);
+    bindSeatPopup(seatId, targetId, pending);
+    return true;
+  }
+  if (isExtensionPopupUrl(url)) {
+    const openerSeat = findSeatOwning(targetInfo.openerId);
+    if (openerSeat) {
+      bindSeatPopup(openerSeat, targetId, { openerId: targetInfo.openerId, openerUrl: "" });
+      return true;
+    }
+  }
+  const openerId = targetInfo.openerId;
+  const seatId = findSeatOwning(openerId);
+  if (!seatId) return false;
+  if (findSeatOwning(targetId)) return false;
+  ownedSet(seatId).add(targetId);
+  seatToTab.set(seatId, targetId);
+  console.log(`Seat ${seatId} adopted popup/tab ${targetId}`);
+  seatEvents.emit("retarget", { seatId, targetId });
+  emitSeatTabs(seatId);
+  return true;
+}
+
+function bindSeatPopup(seatId, targetId, pending) {
+  if (!seatId || !targetId) return;
+  if (seatPopup.get(seatId) === targetId) return;
+  const prev = seatPopup.get(seatId);
+  if (prev && prev !== targetId) {
+    closeTab(prev).catch(() => {});
+  }
+  ownedSet(seatId).add(targetId);
+  seatPopup.set(seatId, targetId);
+  console.log(`Seat ${seatId} opened extension popup ${targetId}`);
+  seatEvents.emit("popup-opened", {
+    seatId,
+    targetId,
+    openerId: pending.openerId || seatToTab.get(seatId) || null,
+    openerUrl: pending.openerUrl || "",
+  });
+}
+
+export async function openSeatExtensionPopup(seatId, ext, openerTargetId) {
+  if (!ext?.popupUrl) return null;
+  pendingExtPopup.set(seatId, {
+    chromeId: ext.chromeId || "",
+    popupUrl: ext.popupUrl,
+    openerId: openerTargetId,
+    openerUrl: openerTargetId ? await targetUrl(openerTargetId) : "",
+    at: Date.now(),
+  });
+  try {
+    const id = await openExtensionPopup(ext, openerTargetId);
+    const pending = pendingExtPopup.get(seatId);
+    if (id && pending) {
+      pendingExtPopup.delete(seatId);
+      bindSeatPopup(seatId, id, pending);
+    }
+    return id;
+  } catch (err) {
+    pendingExtPopup.delete(seatId);
+    throw err;
+  }
+}
+
+export function selectSeatTab(seatId, tabId) {
+  if (!seatOwnsTab(seatId, tabId)) return false;
+  if (seatToTab.get(seatId) === tabId) return true;
+  seatToTab.set(seatId, tabId);
+  seatEvents.emit("retarget", { seatId, targetId: tabId });
+  emitSeatTabs(seatId);
+  return true;
+}
+
+function onTargetDestroyed(targetId) {
+  if (targetId === keeperId) {
+    keeperId = null;
+    ensureKeeperWindow().catch(() => {});
+    return;
+  }
+  const seatId = findSeatOwning(targetId);
+  if (!seatId) return;
+  const owned = ownedSet(seatId);
+  owned.delete(targetId);
+  if (seatPopup.get(seatId) === targetId) {
+    seatPopup.delete(seatId);
+    seatEvents.emit("popup-closed", { seatId, targetId });
+  }
+  if (seatToTab.get(seatId) === targetId) {
+    const popup = seatPopup.get(seatId);
+    const fallback = [...owned].find((id) => id !== popup) || [...owned][0];
+    if (fallback) {
+      seatToTab.set(seatId, fallback);
+      seatEvents.emit("retarget", { seatId, targetId: fallback });
+    } else {
+      seatToTab.delete(seatId);
+    }
+  }
+  emitSeatTabs(seatId);
+}
+
+export async function startSeatTargetWatch() {
+  await watchPageTargets({
+    onCreated: (info) => adoptOpenedTarget(info),
+    onDestroyed: onTargetDestroyed,
+    onChanged: (info) => {
+      if (!findSeatOwning(info.targetId)) adoptOpenedTarget(info);
+      const seatId = findSeatOwning(info.targetId);
+      if (seatId) emitSeatTabs(seatId);
+    },
+  });
+}
+
+export async function ensureSeats() {
+  const pages = await listPages();
+  const alive = new Set(pages.map((p) => p.id));
+
+  for (const seatId of getSeatIds()) {
+    const owned = ownedSet(seatId);
+    for (const id of [...owned]) {
+      if (!alive.has(id) || id === keeperId) owned.delete(id);
+    }
+    let current = seatToTab.get(seatId);
+    if (current && !alive.has(current)) current = [...owned][0];
+    if (current) {
+      owned.add(current);
+      seatToTab.set(seatId, current);
+    } else {
+      seatToTab.delete(seatId);
+    }
+  }
+}
+
+export async function ensureKeeperWindow() {
+  const pages = await listPages();
+  if (keeperId && pages.some((p) => p.id === keeperId)) return keeperId;
+  const existing = pages.find((p) => p.url === "about:blank") || pages[0];
+  if (existing) {
+    keeperId = existing.id;
+  } else {
+    keeperId = await openTab("about:blank", { newWindow: false });
+  }
+  try {
+    await minimizeWindow(keeperId);
+  } catch {
+    // 最小化失败也不影响：这只是防止 Chrome 在最后一个窗口关掉后自行退出
+  }
+  return keeperId;
+}
+
+export async function closeOrphanPages() {
+  await ensureKeeperWindow();
+  const pages = await listPages();
+  for (const page of pages) {
+    if (page.id === keeperId) continue;
+    if (findSeatOwning(page.id)) continue;
+    try {
+      await closeTab(page.id);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function touchSeat(seatId) {
+  if (seatId) lastActivity.set(seatId, Date.now());
+}
+
+export async function acquireSeat(seatId) {
+  if (!getSeatIds().includes(seatId)) return null;
+  await ensureSeats();
+  let current = seatToTab.get(seatId);
+  if (current) {
+    touchSeat(seatId);
+    return current;
+  }
+  await ensureKeeperWindow();
+  current = await openTab(getNewTabUrl() || "about:blank", { newWindow: true });
+  ownedSet(seatId).add(current);
+  seatToTab.set(seatId, current);
+  touchSeat(seatId);
+  console.log(`Seat ${seatId} opened ${current}`);
+  return current;
+}
+
+export async function openSeatHomeTab(seatId, openerTargetId) {
+  const url = getNewTabUrl() || "about:blank";
+  if (openerTargetId) {
+    try {
+      await activateTab(openerTargetId);
+    } catch {
+      // ignore
+    }
+  }
+  const id = await openTab(url, { newWindow: false });
+  if (seatId && getSeatIds().includes(seatId)) {
+    ownedSet(seatId).add(id);
+    seatToTab.set(seatId, id);
+    touchSeat(seatId);
+    seatEvents.emit("retarget", { seatId, targetId: id });
+    emitSeatTabs(seatId);
+  }
+  return id;
+}
+
+const retiring = new Set();
+
+export async function restoreActiveSeats() {
+  const seatIds = new Set();
+  for (const session of sessions.values()) seatIds.add(session.seatId);
+  for (const seatId of lastActivity.keys()) seatIds.add(seatId);
+  for (const seatId of seatToWs.keys()) seatIds.add(seatId);
+  for (const seatId of seatIds) {
+    try {
+      await acquireSeat(seatId);
+    } catch (err) {
+      console.warn(`restore seat ${seatId}:`, err.message);
+    }
+  }
+}
+
+export async function retireSeat(seatId, { closeCode = 4001 } = {}) {
+  if (!seatId || retiring.has(seatId)) return;
+  retiring.add(seatId);
+  lastActivity.delete(seatId);
+  pendingExtPopup.delete(seatId);
+  seatPopup.delete(seatId);
+  const owned = ownedSet(seatId);
+  for (const id of [...owned]) {
+    try {
+      await closeTab(id);
+    } catch {
+      // 标签可能已随 Chrome 重启消失
+    }
+  }
+  owned.clear();
+  seatToTab.delete(seatId);
+  const ws = seatToWs.get(seatId);
+  if (ws) {
+    try {
+      ws.close(closeCode, closeCode === SEAT_IDLE_CLOSE ? "idle logout" : "seat closed");
+    } catch {
+      // ignore
+    }
+  }
+  for (const [token, session] of sessions) {
+    if (session.seatId === seatId) sessions.delete(token);
+  }
+  clearChoosersForOwner(seatId);
+  try {
+    await ensureKeeperWindow();
+  } finally {
+    retiring.delete(seatId);
+  }
+}
+
+export async function startSeatIdleWatcher() {
+  if (IDLE_MS <= 0) return;
+  setInterval(() => {
+    const now = Date.now();
+    for (const [seatId, at] of lastActivity) {
+      if (now - at < IDLE_MS) continue;
+      console.log(`Seat ${seatId} idle ${Math.round((now - at) / 60000)}min, recycling`);
+      retireSeat(seatId, { closeCode: SEAT_IDLE_CLOSE }).catch((err) => console.warn(err.message));
+    }
+  }, 15000).unref();
+}
+
+export async function resolveSeatTab(seatId) {
+  if (!getSeatIds().includes(seatId)) return null;
+  await ensureSeats();
+  const current = seatToTab.get(seatId);
+  const pages = await listPages();
+  if (current && pages.some((p) => p.id === current)) return current;
+  return acquireSeat(seatId);
+}
+
+export function parseCookies(header) {
+  const out = {};
+  if (!header) return out;
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const value = part.slice(idx + 1).trim();
+    if (key) out[key] = decodeURIComponent(value);
+  }
+  return out;
+}
+
+export function sessionFromRequest(req) {
+  const token = parseCookies(req.headers.cookie)[SESSION_COOKIE];
+  if (!token) return null;
+  return sessions.get(token) || null;
+}
+
+export function login(username, password) {
+  const user = findUser(username);
+  if (!user || !verifyPassword(password, user.passwordHash)) return null;
+  const token = randomBytes(24).toString("hex");
+  const session = { username: user.username, seatId: user.seatId };
+  sessions.set(token, session);
+  touchSeat(user.seatId);
+  return { token, session };
+}
+
+export function dropSessionsForUser(username) {
+  for (const [token, session] of sessions) {
+    if (session.username === username) sessions.delete(token);
+  }
+}
+
+export function logout(req) {
+  const token = parseCookies(req.headers.cookie)[SESSION_COOKIE];
+  const session = token ? sessions.get(token) : null;
+  if (token) sessions.delete(token);
+  return session;
+}
+
+export function sessionCookieHeader(token, { clear = false } = {}) {
+  if (clear) return `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800`;
+}
+
+export function claimSeat(seatId, clientWs) {
+  const prev = seatToWs.get(seatId);
+  if (prev && prev !== clientWs && prev.readyState === prev.OPEN) {
+    prev.close(4001, "seat taken");
+  }
+  seatToWs.set(seatId, clientWs);
+  clientWs.on("close", () => {
+    if (seatToWs.get(seatId) === clientWs) seatToWs.delete(seatId);
+  });
+}

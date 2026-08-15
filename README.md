@@ -5,6 +5,8 @@ Protocol): a real tab bar, an embedded screen (canvas + `Page.startScreencast`,
 clicks/keyboard forwarded live), back/forward/reload/address bar, and a button
 to open full DevTools when advanced inspection is needed.
 
+Windows Server 2019 部署（环境安装、服务注册、共用插件）：见 [docs/deploy-windows-server-2019.md](docs/deploy-windows-server-2019.md)。
+
 Ships two ways: a **Docker image**, or a **single self-contained executable**
 with no runtime to install (see [Standalone binary](#standalone-binary-no-docker)).
 

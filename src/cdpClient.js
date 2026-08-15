@@ -12,6 +12,8 @@ const puppeteer = STEALTH_ENABLED ? addExtra(puppeteerCore).use(StealthPlugin())
 
 let browserPromise = null;
 let sessionPromise = null;
+let watchSession = null;
+let watchHandlers = null;
 
 // Dev uniquement : cibler le Chrome d'un conteneur browser-remote DISTANT
 // (ex: le service déployé, http://browser-remote:3000) pour tester la couche
@@ -43,10 +45,60 @@ export async function getBrowser() {
   return browserPromise;
 }
 
+export async function resetBrowserConnection() {
+  const pending = browserPromise;
+  browserPromise = null;
+  sessionPromise = null;
+  watchSession = null;
+  watchHandlers = null;
+  if (!pending) return;
+  try {
+    const browser = await pending;
+    browser.disconnect();
+  } catch {
+    // Chrome 已重启，旧连接失效是正常的
+  }
+}
+
 async function getSession() {
   const browser = await getBrowser();
   if (!sessionPromise) sessionPromise = browser.target().createCDPSession();
   return sessionPromise;
+}
+
+export async function watchPageTargets({ onCreated, onDestroyed, onChanged }) {
+  const session = await getSession();
+  if (watchSession === session && watchHandlers) return;
+
+  if (watchSession && watchHandlers) {
+    watchSession.off("Target.targetCreated", watchHandlers.created);
+    watchSession.off("Target.targetDestroyed", watchHandlers.destroyed);
+    watchSession.off("Target.targetInfoChanged", watchHandlers.changed);
+  }
+
+  const handlers = {
+    created: ({ targetInfo }) => {
+      if (!isWatchablePage(targetInfo)) return;
+      onCreated?.(targetInfo);
+    },
+    destroyed: ({ targetId }) => onDestroyed?.(targetId),
+    changed: ({ targetInfo }) => {
+      if (!isWatchablePage(targetInfo)) return;
+      onChanged?.(targetInfo);
+    },
+  };
+  await session.send("Target.setDiscoverTargets", { discover: true });
+  session.on("Target.targetCreated", handlers.created);
+  session.on("Target.targetDestroyed", handlers.destroyed);
+  session.on("Target.targetInfoChanged", handlers.changed);
+  watchSession = session;
+  watchHandlers = handlers;
+}
+
+function isWatchablePage(info) {
+  if (!info || info.type !== "page") return false;
+  const url = info.url || "";
+  return !url.startsWith("chrome://") && !url.startsWith("chrome-untrusted://") && !url.startsWith("devtools://");
 }
 
 // Chrome headless n'expose pas de notion de "page active/focus" via
@@ -59,15 +111,31 @@ export async function activateTab(id) {
   await session.send("Target.activateTarget", { targetId: id });
 }
 
-export async function openTab(url) {
+export async function openTab(url, { newWindow = false } = {}) {
   const session = await getSession();
-  const { targetId } = await session.send("Target.createTarget", { url });
+  const { targetId } = await session.send("Target.createTarget", { url, newWindow });
   return targetId;
 }
 
 export async function closeTab(id) {
   const session = await getSession();
   await session.send("Target.closeTarget", { targetId: id });
+}
+
+export async function minimizeWindow(targetId) {
+  await setWindowBounds(targetId, { windowState: "minimized" });
+}
+
+export async function setWindowBounds(targetId, bounds) {
+  const session = await getSession();
+  const { windowId } = await session.send("Browser.getWindowForTarget", { targetId });
+  await session.send("Browser.setWindowBounds", { windowId, bounds });
+}
+
+export async function getTargetInfo(targetId) {
+  const session = await getSession();
+  const { targetInfo } = await session.send("Target.getTargetInfo", { targetId });
+  return targetInfo;
 }
 
 // Garantit qu'au démarrage du serveur, un onglet about:blank est déjà ouvert

@@ -1,86 +1,490 @@
 import WebSocket from "ws";
 import { CDP_BASE_URL } from "./chrome.js";
+import { closeTab, openTab } from "./cdpClient.js";
+import { listRuntimeExtensions } from "./extensions.js";
+import { getNewTabUrl } from "./profileUi.js";
+import { seatEvents, listSeatTabs, selectSeatTab, seatOwnsTab, findSeatOwning, resolveSeatTab, touchSeat, openSeatExtensionPopup, openSeatHomeTab } from "./seats.js";
+import { registerFileChooser, cancelFileChooser, clearChoosersForOwner } from "./fileChooser.js";
+import { popupTabShimSource, inspectSelectSource, applySelectSource, POPUP_WIDTH, POPUP_HEIGHT } from "./extensionPopup.js";
 
 const CDP_WS_HOST = new URL(CDP_BASE_URL).host;
 
-// Onglets actuellement regardés par un humain (un screencast ouvert = un
-// viewer). Sert au mode co-pilotage de la couche agent ({tab:"active"}) : agir
-// sur l'onglet que l'humain a sous les yeux. Ordre d'insertion = le dernier
-// ajouté est le plus récemment ouvert.
+const MAX_BUFFERED_BYTES = 1024 * 1024;
+const CAST_QUALITY = 80;
+export const IDLE_CLOSE_CODE = 4002;
+
 const viewedTabs = new Set();
 
-// targetId de l'onglet le plus récemment mis en avant-plan par un humain, ou
-// null si personne ne regarde. (Set préserve l'ordre d'insertion.)
 export function getActiveViewedTab() {
   let last = null;
   for (const id of viewedTabs) last = id;
   return last;
 }
 
-// Pont entre le client (canvas + inputs + navigation) et le WebSocket CDP brut
-// de Chrome pour un onglet précis (ws://.../devtools/page/<id>) — pas de
-// Puppeteer ici : Page.startScreencast pousse des frames JPEG,
-// Input.dispatch*Event reçoit les clics/clavier, Page.navigate* pilote
-// précédent/suivant/reload/adresse. Chrome ne compose/rend réellement que
-// l'onglet actif (Target.activateTarget, voir cdpClient.js), donc le client
-// doit activer l'onglet avant/au moment d'ouvrir le screencast.
-export function attachScreencast(clientWs, targetId) {
-  const chromeWs = new WebSocket(`ws://${CDP_WS_HOST}/devtools/page/${targetId}`);
-  // un viewer humain vient d'ouvrir cet onglet : le marquer comme regardé
-  // (re-insertion => devient le plus récent, cf getActiveViewedTab).
-  viewedTabs.delete(targetId);
-  viewedTabs.add(targetId);
+export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
+  let targetId = initialTargetId;
+  let chromeWs = null;
   let msgId = 0;
   const pending = new Map();
+  let lastFrameAt = 0;
+  let lastSentData = "";
+  let dropCount = 0;
+  let lastDropLog = 0;
+  let pumpTimer = null;
+  let switching = false;
+  let lastSize = null;
+  let reconnectAttempts = 0;
+  let closedByClient = false;
+  let keepTimer = null;
+  let tabsTimer = null;
+  let openedHome = false;
+  const owner = seatId || "admin";
+  let popupWs = null;
+  let popupId = null;
+  let popupMsgId = 0;
+  let popupOpenerUrl = "";
+  const popupPending = new Map();
 
-  const send = (method, params = {}) => {
+  viewedTabs.add(initialTargetId);
+
+  const sendRaw = (method, params = {}) => {
     const id = ++msgId;
-    if (chromeWs.readyState === WebSocket.OPEN) {
+    if (chromeWs && chromeWs.readyState === WebSocket.OPEN) {
       chromeWs.send(JSON.stringify({ id, method, params }));
     }
-    return new Promise((resolve) => pending.set(id, resolve));
+    return id;
   };
 
-  chromeWs.on("open", () => {
-    send("Page.enable");
-    send("Page.startScreencast", { format: "jpeg", quality: 80, everyNthFrame: 1 });
-  });
+  const send = (method, params = {}, timeoutMs = 2000) => {
+    const id = sendRaw(method, params);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (pending.has(id)) {
+          pending.delete(id);
+          resolve(undefined);
+        }
+      }, timeoutMs);
+      pending.set(id, (result) => {
+        clearTimeout(timer);
+        resolve(result);
+      });
+    });
+  };
 
-  chromeWs.on("message", (raw) => {
-    let msg;
-    try {
-      msg = JSON.parse(raw);
-    } catch {
-      return;
-    }
+  function touch() {
+    if (seatId) touchSeat(seatId);
+  }
 
-    if (msg.id !== undefined && pending.has(msg.id)) {
-      pending.get(msg.id)(msg.result);
-      pending.delete(msg.id);
-      return;
-    }
-
-    if (msg.method === "Page.screencastFrame") {
-      const { sessionId, data } = msg.params;
-      send("Page.screencastFrameAck", { sessionId });
-      if (clientWs.readyState === clientWs.OPEN) {
-        clientWs.send(JSON.stringify({ type: "frame", data }));
+  function emitFrame(data) {
+    if (!data || clientWs.readyState !== clientWs.OPEN) return;
+    lastFrameAt = Date.now();
+    if (data === lastSentData) return;
+    if (clientWs.bufferedAmount > MAX_BUFFERED_BYTES) {
+      dropCount += 1;
+      if (lastFrameAt - lastDropLog > 15000) {
+        console.warn(`screencast: dropped ${dropCount} frames (buffered=${clientWs.bufferedAmount})`);
+        dropCount = 0;
+        lastDropLog = lastFrameAt;
       }
       return;
     }
+    lastSentData = data;
+    clientWs.send(`{"type":"frame","data":"${data}"}`);
+  }
 
-    if (msg.method === "Page.frameNavigated" && !msg.params.frame.parentId) {
+  function castParams() {
+    const params = { format: "jpeg", quality: CAST_QUALITY, everyNthFrame: 1 };
+    if (lastSize?.width > 0 && lastSize?.height > 0) {
+      params.maxWidth = lastSize.width;
+      params.maxHeight = lastSize.height;
+    }
+    return params;
+  }
+
+  async function wakePage() {
+    sendRaw("Page.setWebLifecycleState", { state: "active" });
+    sendRaw("Emulation.setFocusEmulationEnabled", { enabled: true });
+  }
+
+  async function captureFallback() {
+    if (!lastSize) return;
+    const shot = await send("Page.captureScreenshot", {
+      format: "jpeg",
+      quality: CAST_QUALITY,
+      fromSurface: true,
+      clip: lastSize
+        ? { x: 0, y: 0, width: lastSize.width, height: lastSize.height, scale: 1 }
+        : undefined,
+    });
+    if (shot?.data) emitFrame(shot.data);
+  }
+
+  function scheduleBlankFallback() {
+    if (pumpTimer) clearTimeout(pumpTimer);
+    pumpTimer = setTimeout(() => {
+      if (lastFrameAt === 0) captureFallback().catch(() => {});
+    }, 2000);
+  }
+
+  async function pushTabs() {
+    if (!seatId || clientWs.readyState !== clientWs.OPEN) return;
+    if (tabsTimer) return;
+    tabsTimer = setTimeout(async () => {
+      tabsTimer = null;
+      if (!seatId || clientWs.readyState !== clientWs.OPEN) return;
+      const tabs = await listSeatTabs(seatId);
       if (clientWs.readyState === clientWs.OPEN) {
-        clientWs.send(JSON.stringify({ type: "navigated", url: msg.params.frame.url }));
+        clientWs.send(JSON.stringify({ type: "tabs", currentId: targetId, tabs }));
+      }
+    }, 200);
+  }
+
+  function goHome() {
+    const url = getNewTabUrl();
+    if (url) sendRaw("Page.navigate", { url });
+  }
+
+  function popupSend(method, params = {}) {
+    const id = ++popupMsgId;
+    if (popupWs && popupWs.readyState === WebSocket.OPEN) {
+      popupWs.send(JSON.stringify({ id, method, params }));
+    }
+    return id;
+  }
+
+  function popupEvaluate(expression, timeoutMs = 2000) {
+    return new Promise((resolve) => {
+      if (!popupWs || popupWs.readyState !== WebSocket.OPEN) {
+        resolve(undefined);
+        return;
+      }
+      const id = popupSend("Runtime.evaluate", { expression, returnByValue: true });
+      const timer = setTimeout(() => {
+        popupPending.delete(id);
+        resolve(undefined);
+      }, timeoutMs);
+      popupPending.set(id, (result) => {
+        clearTimeout(timer);
+        resolve(result?.result?.value);
+      });
+    });
+  }
+
+  function evalSelectResult(hit) {
+    return hit && Array.isArray(hit.options) ? hit : null;
+  }
+
+  async function maybeOpenHtmlSelect(where, x, y) {
+    const expression = inspectSelectSource(x, y);
+    const hit = where === "popup" ? await popupEvaluate(expression) : (await send("Runtime.evaluate", { expression, returnByValue: true }))?.result?.value;
+    const data = evalSelectResult(hit);
+    if (!data) return false;
+    if (clientWs.readyState === clientWs.OPEN) {
+      clientWs.send(JSON.stringify({ type: "html-select", where, ...data }));
+    }
+    return true;
+  }
+
+  function detachPopup() {
+    if (popupWs) {
+      try {
+        popupSend("Page.stopScreencast");
+        popupWs.close();
+      } catch {
+        // ignore
       }
     }
-  });
+    popupWs = null;
+    popupId = null;
+    popupPending.clear();
+    if (clientWs.readyState === clientWs.OPEN) {
+      clientWs.send(JSON.stringify({ type: "popup-close" }));
+    }
+  }
 
-  chromeWs.on("error", (err) => {
-    console.error("screencast chrome ws error:", err.message);
-    clientWs.close();
-  });
-  chromeWs.on("close", () => clientWs.close());
+  function attachPopup(id, openerUrl) {
+    if (!id || id === popupId) return;
+    detachPopup();
+    popupId = id;
+    popupOpenerUrl = openerUrl || popupOpenerUrl;
+    popupWs = new WebSocket(`ws://${CDP_WS_HOST}/devtools/page/${id}`, {
+      maxPayload: 8 * 1024 * 1024,
+      perMessageDeflate: false,
+    });
+    popupWs.on("open", () => {
+      popupSend("Page.enable");
+      popupSend("Runtime.enable");
+      const inject = () =>
+        popupSend("Runtime.evaluate", {
+          expression: popupTabShimSource(popupOpenerUrl),
+          returnByValue: true,
+        });
+      inject();
+      setTimeout(inject, 400);
+      popupSend("Emulation.setDeviceMetricsOverride", {
+        width: POPUP_WIDTH,
+        height: POPUP_HEIGHT,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      popupSend("Page.startScreencast", {
+        format: "jpeg",
+        quality: CAST_QUALITY,
+        everyNthFrame: 1,
+        maxWidth: POPUP_WIDTH,
+        maxHeight: POPUP_HEIGHT,
+      });
+      if (clientWs.readyState === clientWs.OPEN) {
+        clientWs.send(JSON.stringify({ type: "popup-open", width: POPUP_WIDTH, height: POPUP_HEIGHT }));
+      }
+    });
+    popupWs.on("message", (raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(raw);
+      } catch {
+        return;
+      }
+      if (msg.id !== undefined && popupPending.has(msg.id)) {
+        popupPending.get(msg.id)(msg.result);
+        popupPending.delete(msg.id);
+        return;
+      }
+      if (msg.method === "Page.screencastFrame") {
+        const { sessionId, data } = msg.params || {};
+        popupSend("Page.screencastFrameAck", { sessionId });
+        if (data && clientWs.readyState === clientWs.OPEN) {
+          clientWs.send(JSON.stringify({ type: "popup-frame", data }));
+        }
+        return;
+      }
+      if (msg.method === "Page.frameNavigated" && !msg.params?.frame?.parentId) {
+        popupSend("Runtime.evaluate", {
+          expression: popupTabShimSource(popupOpenerUrl),
+          returnByValue: true,
+        });
+      }
+    });
+    popupWs.on("close", () => {
+      if (popupId === id) {
+        popupWs = null;
+        popupId = null;
+        if (clientWs.readyState === clientWs.OPEN) {
+          clientWs.send(JSON.stringify({ type: "popup-close" }));
+        }
+      }
+    });
+  }
+
+  function attachChrome(id) {
+    targetId = id;
+    viewedTabs.add(id);
+    chromeWs = new WebSocket(`ws://${CDP_WS_HOST}/devtools/page/${id}`, {
+      maxPayload: 8 * 1024 * 1024,
+      perMessageDeflate: false,
+    });
+
+    chromeWs.on("open", async () => {
+      switching = false;
+      reconnectAttempts = 0;
+      sendRaw("Page.enable");
+      sendRaw("DOM.enable");
+      sendRaw("Page.setInterceptFileChooserDialog", { enabled: true });
+      await wakePage();
+      sendRaw("Page.startScreencast", castParams());
+      scheduleBlankFallback();
+      if (keepTimer) clearInterval(keepTimer);
+      keepTimer = setInterval(() => {
+        sendRaw("Page.setWebLifecycleState", { state: "active" });
+        sendRaw("Page.getLayoutMetrics");
+      }, 8000);
+      if (lastSize) {
+        sendRaw("Emulation.setDeviceMetricsOverride", {
+          width: lastSize.width,
+          height: lastSize.height,
+          deviceScaleFactor: 1,
+          mobile: false,
+        });
+      }
+      pushTabs();
+      if (seatId && !openedHome) {
+        openedHome = true;
+        goHome();
+      }
+    });
+
+    chromeWs.on("message", (raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(raw);
+      } catch {
+        return;
+      }
+
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        pending.get(msg.id)(msg.result);
+        pending.delete(msg.id);
+        return;
+      }
+
+      if (msg.method === "Page.screencastFrame") {
+        const { sessionId, data } = msg.params;
+        sendRaw("Page.screencastFrameAck", { sessionId });
+        emitFrame(data);
+        return;
+      }
+
+      if (msg.method === "Page.frameNavigated" && !msg.params.frame.parentId) {
+        send("Page.setWebLifecycleState", { state: "active" });
+        sendRaw("Page.setInterceptFileChooserDialog", { enabled: true });
+        pushTabs();
+        if (clientWs.readyState === clientWs.OPEN) {
+          clientWs.send(JSON.stringify({ type: "navigated", url: msg.params.frame.url }));
+        }
+        return;
+      }
+
+      if (msg.method === "Page.fileChooserOpened") {
+        const chooserTarget = targetId;
+        const backendNodeId = msg.params?.backendNodeId;
+        const id = registerFileChooser({
+          owner,
+          applyFiles: async (paths) => {
+            if (targetId !== chooserTarget || !chromeWs || chromeWs.readyState !== WebSocket.OPEN) {
+              throw new Error("页面已切换，请重新点击上传");
+            }
+            const params = { files: paths };
+            if (backendNodeId) params.backendNodeId = backendNodeId;
+            await send("DOM.setFileInputFiles", params, 30000);
+          },
+        });
+        if (clientWs.readyState === clientWs.OPEN) {
+          clientWs.send(JSON.stringify({
+            type: "file-chooser",
+            id,
+            multiple: msg.params?.mode === "selectMultiple",
+          }));
+        }
+        return;
+      }
+
+      if (msg.method === "Page.javascriptDialogOpening") {
+        if (clientWs.readyState === clientWs.OPEN) {
+          clientWs.send(JSON.stringify({
+            type: "js-dialog",
+            dialogType: msg.params?.type || "alert",
+            message: msg.params?.message || "",
+            defaultPrompt: msg.params?.defaultPrompt || "",
+          }));
+        }
+      }
+    });
+
+    chromeWs.on("error", (err) => {
+      console.error("screencast chrome ws error:", err.message);
+    });
+    chromeWs.on("close", () => {
+      if (keepTimer) {
+        clearInterval(keepTimer);
+        keepTimer = null;
+      }
+      if (pumpTimer) {
+        clearTimeout(pumpTimer);
+        pumpTimer = null;
+      }
+      if (switching || closedByClient) return;
+      if (seatId && clientWs.readyState === clientWs.OPEN) {
+        reconnectChrome();
+        return;
+      }
+      clientWs.close();
+    });
+  }
+
+  function reconnectChrome() {
+    if (closedByClient || !seatId || clientWs.readyState !== clientWs.OPEN) return;
+    reconnectAttempts += 1;
+    if (reconnectAttempts > 8) {
+      clientWs.close();
+      return;
+    }
+    switching = true;
+    const delay = Math.min(400 * reconnectAttempts, 3000);
+    setTimeout(() => {
+      Promise.resolve()
+        .then(() => resolveSeatTab(seatId))
+        .then(async (id) => {
+          if (!id) id = await resolveSeatTab(seatId);
+          if (closedByClient || clientWs.readyState !== clientWs.OPEN) return;
+          if (id) {
+            const old = chromeWs;
+            chromeWs = null;
+            if (old) {
+              try {
+                old.close();
+              } catch {
+                // ignore
+              }
+            }
+            attachChrome(id);
+          }
+        })
+        .catch(() => {
+          switching = false;
+          reconnectChrome();
+        });
+    }, delay);
+  }
+  function switchTo(nextId) {
+    if (!nextId || nextId === targetId) return;
+    switching = true;
+    viewedTabs.delete(targetId);
+    if (pumpTimer) {
+      clearTimeout(pumpTimer);
+      pumpTimer = null;
+    }
+    const old = chromeWs;
+    chromeWs = null;
+    if (old) {
+      try {
+        old.close();
+      } catch {
+        // ignore
+      }
+    }
+    attachChrome(nextId);
+  }
+
+  function onRetarget(evt) {
+    if (!seatId || evt.seatId !== seatId) return;
+    switchTo(evt.targetId);
+  }
+
+  function onTabsChanged(evt) {
+    if (!seatId || evt.seatId !== seatId) return;
+    pushTabs();
+  }
+
+  function onPopupOpened(evt) {
+    if (evt.seatId !== owner) return;
+    attachPopup(evt.targetId, evt.openerUrl);
+  }
+
+  function onPopupClosed(evt) {
+    if (evt.seatId !== owner) return;
+    if (popupId && evt.targetId && evt.targetId !== popupId) return;
+    detachPopup();
+  }
+
+  seatEvents.on("popup-opened", onPopupOpened);
+  seatEvents.on("popup-closed", onPopupClosed);
+  if (seatId) {
+    seatEvents.on("retarget", onRetarget);
+    seatEvents.on("tabs-changed", onTabsChanged);
+    touchSeat(seatId);
+  }
+
+  attachChrome(initialTargetId);
 
   clientWs.on("message", (raw) => {
     let msg;
@@ -90,33 +494,109 @@ export function attachScreencast(clientWs, targetId) {
       return;
     }
     if (msg.type === "back" || msg.type === "forward") {
+      touch();
       navigateHistory(send, msg.type);
     } else if (msg.type === "reload") {
-      send("Page.reload", { ignoreCache: false });
+      touch();
+      sendRaw("Page.reload", { ignoreCache: false });
     } else if (msg.type === "navigate" && msg.url) {
-      send("Page.navigate", { url: msg.url });
+      touch();
+      sendRaw("Page.navigate", { url: msg.url });
+    } else if (msg.type === "select-tab" && seatId && msg.id) {
+      touch();
+      selectSeatTab(seatId, msg.id);
+    } else if (msg.type === "close-tab" && seatId && msg.id) {
+      touch();
+      if (seatOwnsTab(seatId, msg.id)) closeTab(msg.id).catch(() => {});
+    } else if (msg.type === "home") {
+      touch();
+      const url = getNewTabUrl();
+      if (seatId) {
+        openSeatHomeTab(seatId, targetId).catch((err) => console.warn("open home tab:", err.message));
+      } else if (url) {
+        openTab(url).catch((err) => console.warn("open home tab:", err.message));
+      }
+    } else if (msg.type === "open-extension" && msg.id) {
+      touch();
+      const ext = listRuntimeExtensions().find((e) => e.id === msg.id || e.chromeId === msg.id);
+      if (ext?.popupUrl) {
+        openSeatExtensionPopup(owner, ext, targetId).catch((err) => console.warn("open extension popup:", err.message));
+      } else if (ext?.openUrl) {
+        sendRaw("Page.navigate", { url: ext.openUrl });
+      }
+    } else if (msg.type === "close-popup") {
+      if (popupId) closeTab(popupId).catch(() => {});
+    } else if (msg.type === "html-select-pick") {
+      touch();
+      const expression = applySelectSource(msg.value);
+      if (msg.where === "popup") popupEvaluate(expression).catch(() => {});
+      else send("Runtime.evaluate", { expression, returnByValue: true });
+    } else if (msg.type === "popup-input" && msg.event) {
+      touch();
+      const ev = msg.event;
+      if (ev.type === "mouseDown") {
+        maybeOpenHtmlSelect("popup", ev.x, ev.y).then((opened) => {
+          if (!opened) dispatchInput(popupSend, ev);
+        });
+        return;
+      }
+      dispatchInput(popupSend, ev);
+    } else if (msg.type === "file-chooser-cancel" && msg.id) {
+      cancelFileChooser(msg.id, owner);
+    } else if (msg.type === "js-dialog-result") {
+      sendRaw("Page.handleJavaScriptDialog", {
+        accept: !!msg.accept,
+        promptText: String(msg.promptText || ""),
+      });
     } else if (msg.type === "resize" && msg.width > 0 && msg.height > 0) {
-      // Emulation.setDeviceMetricsOverride plutôt que Browser.setWindowBounds :
-      // ce dernier redimensionne la fenêtre OS-level, qui réserve en interne
-      // ~87px de hauteur (chrome de fenêtre fantôme) même en headless — écart
-      // vérifié empiriquement. setDeviceMetricsOverride pilote directement la
-      // taille de rendu de la page, donc les frames du screencast matchent
-      // exactement width/height demandés, sans ce décalage.
-      send("Emulation.setDeviceMetricsOverride", {
-        width: Math.round(msg.width),
-        height: Math.round(msg.height),
-        deviceScaleFactor: 0,
+      const next = { width: Math.round(msg.width), height: Math.round(msg.height) };
+      if (lastSize && lastSize.width === next.width && lastSize.height === next.height) return;
+      touch();
+      // 管理员看席位已在用的标签时，不要改视口，否则会和席位互相把页面拉大拉小。
+      if (!seatId && findSeatOwning(targetId)) return;
+      lastSize = next;
+      sendRaw("Emulation.setDeviceMetricsOverride", {
+        width: lastSize.width,
+        height: lastSize.height,
+        deviceScaleFactor: 1,
         mobile: false,
       });
+      sendRaw("Page.startScreencast", castParams());
     } else {
-      dispatchInput(send, msg);
+      touch();
+      if (msg.type === "mouseDown") {
+        maybeOpenHtmlSelect("page", msg.x, msg.y).then((opened) => {
+          if (!opened) dispatchInput(sendRaw, msg);
+        });
+        return;
+      }
+      dispatchInput(sendRaw, msg);
     }
   });
 
   clientWs.on("close", () => {
+    closedByClient = true;
     viewedTabs.delete(targetId);
-    send("Page.stopScreencast");
-    chromeWs.close();
+    seatEvents.off("popup-opened", onPopupOpened);
+    seatEvents.off("popup-closed", onPopupClosed);
+    if (seatId) {
+      seatEvents.off("retarget", onRetarget);
+      seatEvents.off("tabs-changed", onTabsChanged);
+    }
+    detachPopup();
+    if (pumpTimer) clearTimeout(pumpTimer);
+    if (tabsTimer) clearTimeout(tabsTimer);
+    if (keepTimer) clearInterval(keepTimer);
+    lastSentData = "";
+    switching = true;
+    sendRaw("Page.stopScreencast");
+    sendRaw("Page.handleJavaScriptDialog", { accept: false });
+    clearChoosersForOwner(owner);
+    for (const [id, resolve] of pending) {
+      pending.delete(id);
+      resolve(undefined);
+    }
+    if (chromeWs) chromeWs.close();
   });
 }
 

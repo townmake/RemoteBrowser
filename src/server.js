@@ -1,21 +1,35 @@
 import http from "node:http";
 import { WebSocketServer } from "ws";
-import { spawnChrome, waitForChrome } from "./chrome.js";
+import { spawnChrome, waitForChrome, restartChrome } from "./chrome.js";
 import { resolveChrome } from "./chromeResolver.js";
 import { proxyHttp, proxyWs, isProxiedPath } from "./proxy.js";
 import { handleAppRoute } from "./routes.js";
 import { handleAgentRoute } from "./agent/routes.js";
 import { attachScreencast } from "./screencast.js";
-import { ensureDefaultTab } from "./cdpClient.js";
+import {
+  closeOrphanPages,
+  restoreActiveSeats,
+  sessionFromRequest,
+  resolveSeatTab,
+  claimSeat,
+  startSeatTargetWatch,
+  startSeatIdleWatcher,
+} from "./seats.js";
+import { adminFromRequest } from "./adminAuth.js";
+import { resetBrowserConnection } from "./cdpClient.js";
+import { bindExtensionsToChrome, setChromeRestarter } from "./extensions.js";
+import { loadConfig } from "./dataStore.js";
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = "0.0.0.0";
 const SCREENCAST_RE = /^\/api\/tabs\/([^/]+)\/screencast$/;
+const SEAT_CAST_RE = /^\/api\/seat\/screencast$/;
 
 // Toute erreur de mise en route de Chrome porte déjà un message rédigé pour
 // l'utilisateur (chemin cherché, paquet manquant, quoi faire) : on l'affiche
 // tel quel plutôt qu'une stack trace, qui n'apprendrait rien de plus.
 try {
+  loadConfig();
   spawnChrome(await resolveChrome());
   await waitForChrome();
 } catch (err) {
@@ -23,9 +37,23 @@ try {
   process.exit(1);
 }
 console.log("Chrome CDP prêt.");
-await ensureDefaultTab();
+await closeOrphanPages();
+await startSeatTargetWatch();
+await startSeatIdleWatcher();
+await bindExtensionsToChrome();
 
-const screencastWss = new WebSocketServer({ noServer: true });
+setChromeRestarter(async () => {
+  console.log("Restarting Chrome to apply extensions…");
+  await restartChrome();
+  await resetBrowserConnection();
+  await closeOrphanPages();
+  await restoreActiveSeats();
+  await startSeatTargetWatch();
+  await bindExtensionsToChrome();
+  console.log("Chrome restarted.");
+});
+
+const screencastWss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 2 * 1024 * 1024 });
 
 const server = http.createServer((req, res) => {
   const pathname = new URL(req.url, "http://localhost").pathname;
@@ -49,8 +77,35 @@ const server = http.createServer((req, res) => {
 
 server.on("upgrade", (req, socket, head) => {
   const pathname = new URL(req.url, "http://localhost").pathname;
+  if (SEAT_CAST_RE.test(pathname)) {
+    const session = sessionFromRequest(req);
+    if (!session) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    resolveSeatTab(session.seatId)
+      .then((tabId) => {
+        if (!tabId) {
+          socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        screencastWss.handleUpgrade(req, socket, head, (clientWs) => {
+          claimSeat(session.seatId, clientWs);
+          attachScreencast(clientWs, tabId, { seatId: session.seatId });
+        });
+      })
+      .catch(() => socket.destroy());
+    return;
+  }
   const screencastMatch = pathname.match(SCREENCAST_RE);
   if (screencastMatch) {
+    if (!adminFromRequest(req)) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
     screencastWss.handleUpgrade(req, socket, head, (clientWs) => {
       attachScreencast(clientWs, screencastMatch[1]);
     });

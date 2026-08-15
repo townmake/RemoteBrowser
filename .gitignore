@@ -2,3 +2,5 @@ node_modules/
 *.log
 dist/
 src/generated/
+chrome-profile/
+app-data/

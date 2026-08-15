@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>席位</title>
+<style>
+  :root {
+    --bar-bg: #1c1c1e;
+    --bar-fg: #e4e4e7;
+    --bar-fg-dim: #8b8b90;
+    --accent: #3b82f6;
+    --stage-bg: #0a0a0b;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex;
+    flex-direction: column;
+    font-family: -apple-system, "Segoe UI", "PingFang SC", sans-serif;
+    background: var(--stage-bg);
+    overflow: hidden;
+  }
+  #top {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    background: var(--bar-bg);
+    color: var(--bar-fg);
+    flex: none;
+  }
+  #who { font-size: 13px; color: var(--bar-fg-dim); white-space: nowrap; }
+  #toolbar { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; }
+  #toolbar button {
+    width: 36px; height: 36px; border: 0; border-radius: 8px;
+    background: transparent; color: var(--bar-fg); cursor: pointer;
+  }
+  #toolbar button:hover { background: #2c2c2e; }
+  #toolbar button:disabled { opacity: 0.35; cursor: default; }
+  #toolbar button svg { width: 18px; height: 18px; display: block; margin: auto; }
+  #address {
+    flex: 1; min-width: 0; height: 36px; padding: 0 12px;
+    border: 0; border-radius: 8px; background: #2c2c2e; color: var(--bar-fg); font-size: 14px;
+  }
+  #logout, #home-btn {
+    border: 0; background: transparent; color: var(--bar-fg-dim);
+    font-size: 13px; cursor: pointer; white-space: nowrap;
+    padding: 6px 10px; border-radius: 8px;
+  }
+  #home-btn:hover, #logout:hover { background: #2c2c2e; color: var(--bar-fg); }
+  #exts { display: flex; align-items: center; gap: 4px; flex: none; }
+  #exts button {
+    width: 32px; height: 32px; padding: 4px; border: 0; border-radius: 8px;
+    background: transparent; cursor: pointer;
+  }
+  #exts button:hover { background: #2c2c2e; }
+  #exts img { width: 20px; height: 20px; display: block; }
+  #tabbar {
+    display: none;
+    align-items: stretch;
+    gap: 2px;
+    padding: 0 8px 0;
+    background: var(--bar-bg);
+    flex: none;
+    overflow-x: auto;
+  }
+  #tabbar.visible { display: flex; }
+  .stab {
+    display: flex; align-items: center; gap: 6px;
+    min-width: 88px; max-width: 200px;
+    padding: 7px 10px; border-radius: 8px 8px 0 0;
+    color: var(--bar-fg-dim); background: transparent; cursor: pointer;
+    font-size: 12px;
+  }
+  .stab.active { background: #2c2c2e; color: var(--bar-fg); }
+  .stab .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .stab .x { opacity: 0.5; font-size: 14px; padding: 0 2px; }
+  .stab .x:hover { opacity: 1; color: #fff; }
+  #stage { flex: 1; position: relative; background: var(--stage-bg); min-height: 0; }
+  #screen { display: none; width: 100%; height: 100%; object-fit: contain; outline: none; }
+  #empty, #loading {
+    display: none; position: absolute; inset: 0;
+    place-content: center; color: var(--bar-fg-dim); font-size: 14px; text-align: center; padding: 24px;
+  }
+  #empty button {
+    margin-top: 14px; padding: 8px 16px; border: 0; border-radius: 8px;
+    background: var(--accent); color: #fff; cursor: pointer; font-size: 14px;
+  }
+</style>
+</head>
+<body>
+  <div id="top">
+    <div id="who">登录中…</div>
+    <div id="toolbar">
+      <button id="back-btn" title="后退" disabled>
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg>
+      </button>
+      <button id="forward-btn" title="前进" disabled>
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 4l-1.41 1.41L16.17 11H4v2h12.17l-5.58 5.59L12 20l8-8z"/></svg>
+      </button>
+      <button id="reload-btn" title="刷新" disabled>
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M17.65 6.35A7.958 7.958 0 0012 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08a5.99 5.99 0 01-5.65 4c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
+      </button>
+      <input type="text" id="address" placeholder="输入地址" autocomplete="off" disabled />
+    </div>
+    <div id="exts"></div>
+    <button id="home-btn" type="button" title="主页">主页</button>
+    <button id="logout" type="button">退出</button>
+  </div>
+  <div id="tabbar"></div>
+  <div id="stage">
+    <div id="empty">未连接到席位</div>
+    <div id="loading">正在连接席位…</div>
+    <canvas id="screen" tabindex="0"></canvas>
+  </div>
+  <script src="/remote-dialogs.js"></script>
+  <script>
+    const stage = document.getElementById("stage");
+    const canvas = document.getElementById("screen");
+    const emptyEl = document.getElementById("empty");
+    const loadingEl = document.getElementById("loading");
+    const ctx = canvas.getContext("2d");
+    const backBtn = document.getElementById("back-btn");
+    const forwardBtn = document.getElementById("forward-btn");
+    const reloadBtn = document.getElementById("reload-btn");
+    const addressInput = document.getElementById("address");
+    const whoEl = document.getElementById("who");
+    const tabbar = document.getElementById("tabbar");
+    const extsEl = document.getElementById("exts");
+
+    const remoteDialogs = installRemoteDialogs({
+      uploadUrl: "/api/remote-upload",
+      send: (msg) => sendNav(msg),
+    });
+    const extPopup = installExtPopup({ send: (msg) => sendNav(msg) });
+    const htmlSelect = installHtmlSelectBridge({
+      send: (msg) => sendNav(msg),
+      getCanvas: (where) => (where === "popup" ? document.getElementById("br-ext-popup-screen") : canvas),
+    });
+    let socket = null;
+    let currentTabId = null;
+    const frameImg = new Image();
+    frameImg.onload = () => {
+      const w = frameImg.naturalWidth;
+      const h = frameImg.naturalHeight;
+      if (Math.abs(canvas.width - w) > 4 || Math.abs(canvas.height - h) > 4) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      ctx.drawImage(frameImg, 0, 0, canvas.width, canvas.height);
+    };
+
+    function setStage(mode) {
+      canvas.style.display = mode === "screen" ? "block" : "none";
+      emptyEl.style.display = mode === "empty" ? "block" : "none";
+      loadingEl.style.display = mode === "loading" ? "block" : "none";
+      const on = mode === "screen";
+      for (const btn of [backBtn, forwardBtn, reloadBtn]) btn.disabled = !on;
+      addressInput.disabled = !on;
+    }
+
+    function sendNav(msg) {
+      if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(msg));
+    }
+
+    async function boot() {
+      const res = await fetch("/api/me");
+      if (res.status === 401) {
+        location.href = "/login";
+        return;
+      }
+      const me = await res.json();
+      whoEl.textContent = `${me.username} · ${me.seatId}`;
+      document.title = `${me.username} 席位`;
+      await loadChromeUi();
+      connect();
+    }
+
+    async function loadChromeUi() {
+      try {
+        const res = await fetch("/api/extensions");
+        if (!res.ok) return;
+        const data = await res.json();
+        renderExts(data.extensions || []);
+      } catch {
+        // ignore
+      }
+    }
+
+    function renderExts(extensions) {
+      extsEl.innerHTML = "";
+      for (const ext of extensions) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.title = ext.name;
+        if (ext.iconUrl) {
+          const img = document.createElement("img");
+          img.src = ext.iconUrl;
+          img.alt = "";
+          btn.appendChild(img);
+        } else {
+          btn.textContent = "P";
+        }
+        btn.addEventListener("click", () => sendNav({ type: "open-extension", id: ext.id }));
+        extsEl.appendChild(btn);
+      }
+    }
+
+    let reconnectTimer = null;
+    let stopReconnect = false;
+
+    function connect() {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (socket) {
+        socket.onclose = null;
+        socket.close();
+      }
+      setStage("loading");
+      const scheme = location.protocol === "https:" ? "wss" : "ws";
+      socket = new WebSocket(`${scheme}://${location.host}/api/seat/screencast`);
+      socket.onopen = () => {
+        setStage("screen");
+        lastSentSize = null;
+        const rect = stage.getBoundingClientRect();
+        sendResize(Math.round(rect.width), Math.round(rect.height));
+      };
+      socket.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (htmlSelect.handleMessage(msg) || remoteDialogs.handleMessage(msg) || extPopup.handleMessage(msg)) return;
+        if (msg.type === "frame") frameImg.src = "data:image/jpeg;base64," + msg.data;
+        if (msg.type === "navigated" && document.activeElement !== addressInput) {
+          const url = msg.url || "";
+          addressInput.value = !url || url === "about:blank" || url.startsWith("chrome-extension://") ? "" : url;
+          if (url.startsWith("chrome-extension://") && url.includes("newtab")) addressInput.placeholder = "主页";
+          else addressInput.placeholder = "输入地址";
+        }
+        if (msg.type === "tabs") renderTabs(msg.tabs || [], msg.currentId);
+      };
+      socket.onclose = (ev) => {
+        if (stopReconnect) return;
+        if (ev.code === 4001) {
+          stopReconnect = true;
+          emptyEl.textContent = "该席位已在其他窗口打开，当前窗口已断开。";
+          setStage("empty");
+          return;
+        }
+        if (ev.code === 4003) {
+          stopReconnect = true;
+          emptyEl.textContent = "超过 30 分钟无操作，已自动退出。";
+          setStage("empty");
+          fetch("/api/logout", { method: "POST" }).finally(() => {
+            location.href = "/login";
+          });
+          return;
+        }
+        if (stopReconnect) {
+          emptyEl.textContent = "连接已断开，刷新页面可重连。";
+          setStage("empty");
+          return;
+        }
+        emptyEl.textContent = "连接中断，正在重连…";
+        setStage("empty");
+        reconnectTimer = setTimeout(connect, 800);
+      };
+    }
+
+    function renderTabs(tabs, currentId) {
+      currentTabId = currentId || currentTabId;
+      tabbar.classList.toggle("visible", tabs.length > 1);
+      tabbar.innerHTML = "";
+      for (const tab of tabs) {
+        const el = document.createElement("div");
+        el.className = "stab" + (tab.id === currentTabId ? " active" : "");
+        const label = document.createElement("span");
+        label.className = "label";
+        label.textContent = tab.title || tab.url || "新标签";
+        el.appendChild(label);
+        if (tabs.length > 1) {
+          const x = document.createElement("span");
+          x.className = "x";
+          x.textContent = "×";
+          x.addEventListener("click", (e) => {
+            e.stopPropagation();
+            sendNav({ type: "close-tab", id: tab.id });
+          });
+          el.appendChild(x);
+        }
+        el.addEventListener("click", () => sendNav({ type: "select-tab", id: tab.id }));
+        tabbar.appendChild(el);
+      }
+    }
+
+    backBtn.addEventListener("click", () => sendNav({ type: "back" }));
+    forwardBtn.addEventListener("click", () => sendNav({ type: "forward" }));
+    reloadBtn.addEventListener("click", () => sendNav({ type: "reload" }));
+    addressInput.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter") return;
+      let url = addressInput.value.trim();
+      if (!url) return;
+      if (!/^https?:\/\//.test(url)) url = "https://" + url;
+      sendNav({ type: "navigate", url });
+      canvas.focus();
+    });
+
+    document.getElementById("home-btn").addEventListener("click", () => {
+      sendNav({ type: "home" });
+      canvas.focus();
+    });
+    document.getElementById("logout").addEventListener("click", async () => {
+      stopReconnect = true;
+      await fetch("/api/logout", { method: "POST" });
+      location.href = "/login";
+    });
+
+    let lastSentSize = null;
+    let resizeTimer = null;
+    function sendResize(width, height) {
+      if (!socket || socket.readyState !== WebSocket.OPEN || width <= 0 || height <= 0) return;
+      if (lastSentSize && Math.abs(lastSentSize.width - width) < 8 && Math.abs(lastSentSize.height - height) < 8) return;
+      lastSentSize = { width, height };
+      socket.send(JSON.stringify({ type: "resize", width, height }));
+    }
+    new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => {
+          sendResize(Math.round(entry.contentRect.width), Math.round(entry.contentRect.height));
+        }, 150);
+      }
+    }).observe(stage);
+
+    function sendInput(msg) {
+      if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(msg));
+    }
+    function modifiersOf(e) {
+      return { alt: e.altKey, ctrl: e.ctrlKey, meta: e.metaKey, shift: e.shiftKey };
+    }
+    function remoteCoords(e) {
+      const scaleX = canvas.width / canvas.clientWidth;
+      const scaleY = canvas.height / canvas.clientHeight;
+      return { x: e.offsetX * scaleX, y: e.offsetY * scaleY };
+    }
+    const BUTTON_NAMES = ["left", "middle", "right"];
+    canvas.addEventListener("mousedown", (e) => {
+      canvas.focus();
+      const { x, y } = remoteCoords(e);
+      sendInput({ type: "mouseDown", x, y, button: BUTTON_NAMES[e.button] || "left", buttons: e.buttons, modifiers: modifiersOf(e) });
+    });
+    canvas.addEventListener("mouseup", (e) => {
+      const { x, y } = remoteCoords(e);
+      sendInput({ type: "mouseUp", x, y, button: BUTTON_NAMES[e.button] || "left", buttons: e.buttons, modifiers: modifiersOf(e) });
+    });
+    let lastMove = 0;
+    canvas.addEventListener("mousemove", (e) => {
+      const now = performance.now();
+      if (now - lastMove < 30) return;
+      lastMove = now;
+      const { x, y } = remoteCoords(e);
+      sendInput({ type: "mouseMove", x, y, buttons: e.buttons, modifiers: modifiersOf(e) });
+    });
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const { x, y } = remoteCoords(e);
+      sendInput({ type: "wheel", x, y, deltaX: e.deltaX, deltaY: e.deltaY, modifiers: modifiersOf(e) });
+    }, { passive: false });
+    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    const SPECIAL_TEXT = { Enter: "\r", Tab: "\t" };
+    function keyMsg(type, e) {
+      const text = e.key.length === 1 ? e.key : SPECIAL_TEXT[e.key];
+      return { type, key: e.key, code: e.code, keyCode: e.keyCode, text: type === "keyDown" ? text : undefined, modifiers: modifiersOf(e) };
+    }
+    canvas.addEventListener("keydown", (e) => {
+      e.preventDefault();
+      sendInput(keyMsg("keyDown", e));
+    });
+    canvas.addEventListener("keyup", (e) => {
+      e.preventDefault();
+      sendInput(keyMsg("keyUp", e));
+    });
+
+    boot();
+    setInterval(() => {
+      if (document.visibilityState === "visible") loadChromeUi();
+    }, 8000);
+  </script>
+</body>
+</html>

@@ -141,6 +141,13 @@
   #toolbar #devtools-btn { width: auto; padding: 0 10px; font-size: 12px; font-weight: 600; gap: 6px; }
   #toolbar #devtools-btn svg { width: 15px; height: 15px; }
   #toolbar #devtools-btn.active { background: var(--accent); color: #fff; }
+  #exts { display: flex; align-items: center; gap: 4px; flex: none; }
+  #exts button {
+    width: 30px; height: 30px; padding: 4px; border: 0; border-radius: 7px;
+    background: transparent; cursor: pointer;
+  }
+  #exts button:hover { background: var(--tab-hover); }
+  #exts img { width: 18px; height: 18px; display: block; }
   #address {
     flex: 1;
     padding: 6px 12px;
@@ -179,6 +186,10 @@
     color: var(--bar-fg-dim);
     font-size: 14px;
     text-align: center;
+  }
+  #empty button {
+    margin-top: 14px; padding: 8px 16px; border: 0; border-radius: 8px;
+    background: var(--accent); color: #fff; cursor: pointer; font-size: 13px;
   }
 
   /* Panneau DevTools ancré (iframe sur le vrai devtools-frontend de Chrome,
@@ -247,6 +258,7 @@
       <svg viewBox="0 0 24 24" fill="currentColor"><path d="M17.65 6.35A7.958 7.958 0 0012 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08a5.99 5.99 0 01-5.65 4c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
     </button>
     <input type="text" id="address" placeholder="Rechercher ou saisir une adresse" autocomplete="off" />
+    <div id="exts"></div>
     <button id="devtools-btn" title="Afficher/masquer les DevTools">
       <svg viewBox="0 0 24 24" fill="currentColor"><path d="M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0L19.2 12l-4.6-4.6L16 6l6 6-6 6-1.4-1.4z"/></svg>
       <span>DevTools</span>
@@ -264,6 +276,7 @@
     </div>
   </div>
 
+  <script src="/remote-dialogs.js"></script>
   <script>
     const tabbar = document.getElementById("tabbar");
     const newTabBtn = document.getElementById("new-tab-btn");
@@ -276,6 +289,7 @@
     const forwardBtn = document.getElementById("forward-btn");
     const reloadBtn = document.getElementById("reload-btn");
     const addressInput = document.getElementById("address");
+    const extsEl = document.getElementById("exts");
     const devtoolsBtn = document.getElementById("devtools-btn");
     const workspace = document.getElementById("workspace");
     const devtoolsHandle = document.getElementById("devtools-handle");
@@ -285,13 +299,32 @@
     let tabs = [];
     let activeId = null;
     let socket = null;
+    const remoteDialogs = installRemoteDialogs({
+      uploadUrl: "/api/remote-upload",
+      send: (msg) => {
+        if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(msg));
+      },
+    });
+    const extPopup = installExtPopup({
+      send: (msg) => {
+        if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(msg));
+      },
+    });
+    const htmlSelect = installHtmlSelectBridge({
+      send: (msg) => {
+        if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(msg));
+      },
+      getCanvas: (where) => (where === "popup" ? document.getElementById("br-ext-popup-screen") : canvas),
+    });
     const frameImg = new Image();
     frameImg.onload = () => {
-      if (canvas.width !== frameImg.naturalWidth || canvas.height !== frameImg.naturalHeight) {
-        canvas.width = frameImg.naturalWidth;
-        canvas.height = frameImg.naturalHeight;
+      const w = frameImg.naturalWidth;
+      const h = frameImg.naturalHeight;
+      if (Math.abs(canvas.width - w) > 4 || Math.abs(canvas.height - h) > 4) {
+        canvas.width = w;
+        canvas.height = h;
       }
-      ctx.drawImage(frameImg, 0, 0);
+      ctx.drawImage(frameImg, 0, 0, canvas.width, canvas.height);
     };
 
     function setStage(mode) {
@@ -376,16 +409,54 @@
       };
       socket.onmessage = (ev) => {
         const msg = JSON.parse(ev.data);
+        if (htmlSelect.handleMessage(msg) || remoteDialogs.handleMessage(msg) || extPopup.handleMessage(msg)) return;
         if (msg.type === "frame") frameImg.src = "data:image/jpeg;base64," + msg.data;
         if (msg.type === "navigated" && document.activeElement !== addressInput) addressInput.value = addressValueFor(msg.url);
       };
-      socket.onclose = () => {
-        if (activeId === id) setStage("empty");
+      socket.onclose = (ev) => {
+        if (activeId !== id) return;
+        if (ev.code === 4002) {
+          emptyEl.innerHTML = "已暂停投屏（约 10 分钟无操作）。<br><button type=\"button\" id=\"admin-resume\">恢复连接</button>";
+          setStage("empty");
+          document.getElementById("admin-resume")?.addEventListener("click", () => connectScreencast(id));
+          return;
+        }
+        setStage("empty");
       };
     }
 
     function sendNav(msg) {
       if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(msg));
+    }
+
+    async function loadChromeUi() {
+      try {
+        const res = await fetch("/api/extensions");
+        if (!res.ok) return;
+        const data = await res.json();
+        renderExts(data.extensions || []);
+      } catch {
+        // ignore
+      }
+    }
+
+    function renderExts(extensions) {
+      extsEl.innerHTML = "";
+      for (const ext of extensions) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.title = ext.name;
+        if (ext.iconUrl) {
+          const img = document.createElement("img");
+          img.src = ext.iconUrl;
+          img.alt = "";
+          btn.appendChild(img);
+        } else {
+          btn.textContent = "P";
+        }
+        btn.addEventListener("click", () => sendNav({ type: "open-extension", id: ext.id }));
+        extsEl.appendChild(btn);
+      }
     }
     backBtn.addEventListener("click", () => sendNav({ type: "back" }));
     forwardBtn.addEventListener("click", () => sendNav({ type: "forward" }));
@@ -456,7 +527,7 @@
 
     function sendResize(width, height) {
       if (!socket || socket.readyState !== WebSocket.OPEN || width <= 0 || height <= 0) return;
-      if (lastSentSize && lastSentSize.width === width && lastSentSize.height === height) return;
+      if (lastSentSize && Math.abs(lastSentSize.width - width) < 8 && Math.abs(lastSentSize.height - height) < 8) return;
       lastSentSize = { width, height };
       socket.send(JSON.stringify({ type: "resize", width, height }));
     }
@@ -570,6 +641,8 @@
     });
 
     setStage("empty");
+    loadChromeUi();
+    setInterval(loadChromeUi, 8000);
     refreshTabs();
     setInterval(refreshTabs, 3000);
   </script>

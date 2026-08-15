@@ -1,8 +1,9 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, readlinkSync, rmSync } from "node:fs";
 import { hostname, platform } from "node:os";
 import { join } from "node:path";
 import { ChromeSetupError } from "./chromeResolver.js";
+import { enabledExtensionPaths } from "./dataStore.js";
 import { dataDir } from "./paths.js";
 
 const CDP_HOST = "127.0.0.1";
@@ -10,6 +11,10 @@ const CDP_PORT = 9222;
 const USER_DATA_DIR = process.env.CHROME_USER_DATA_DIR || join(dataDir(), "chrome-profile");
 
 export const STEALTH_ENABLED = /^(1|true)$/i.test(process.env.ACTIVATE_STEALTH_PLUGIN || "");
+
+export function chromeUserDataDir() {
+  return USER_DATA_DIR;
+}
 
 // Le bac à sable de Chrome est une vraie protection : on ne le désactive que
 // là où il ne peut pas fonctionner — sous root (Chrome refuse alors de démarrer
@@ -44,21 +49,37 @@ const NO_SANDBOX = process.env.CHROME_NO_SANDBOX
 // prod n'a pas été reproduit tel quel dans le sandbox de dev (screencast
 // headless throttlé sans vraie surface) — retirer le compositing software
 // forcé est le remède documenté et ne peut, au pire, qu'être neutre côté CPU.
-const CHROME_ARGS = [
-  "--headless=new",
-  ...(NO_SANDBOX ? ["--no-sandbox"] : []),
-  `--remote-debugging-port=${CDP_PORT}`,
-  `--remote-debugging-address=${CDP_HOST}`,
-  "--remote-allow-origins=*",
-  `--user-data-dir=${USER_DATA_DIR}`,
-  "--enable-unsafe-swiftshader",
-  "--window-size=1512,982",
-  // puppeteer-extra-plugin-stealth pose ce flag lui-même via son hook
-  // `beforeLaunch`, qui ne se déclenche jamais ici puisque Chrome est démarré
-  // par `spawnChrome()` et non par puppeteer (on se contente de `.connect()`
-  // dans cdpClient.js) — on le reproduit donc à la main.
-  ...(STEALTH_ENABLED ? ["--disable-blink-features=AutomationControlled"] : []),
-];
+const HEADLESS = /^(1|true)$/i.test(process.env.CHROME_HEADLESS || "");
+
+function chromeArgs() {
+  const extensionPaths = enabledExtensionPaths().map((p) => p.replace(/\\/g, "/"));
+  return [
+    ...(HEADLESS
+      ? ["--headless=new"]
+      : ["--no-first-run", "--no-default-browser-check", "--hide-crash-restore-bubble", "--disable-restore-session-state"]),
+    ...(NO_SANDBOX ? ["--no-sandbox"] : []),
+    `--remote-debugging-port=${CDP_PORT}`,
+    `--remote-debugging-address=${CDP_HOST}`,
+    "--remote-allow-origins=*",
+    `--user-data-dir=${USER_DATA_DIR}`,
+    "--enable-unsafe-swiftshader",
+    "--window-size=1280,800",
+    // 多席位会同时投屏后台窗口：关掉后台节流/遮挡，否则被挡住的窗口不出画面。
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-background-timer-throttling",
+    // DisableLoadExtensionCommandLineSwitch：新版 Chrome 默认禁止 --load-extension。
+    "--disable-features=CalculateNativeWinOcclusion,DisableLoadExtensionCommandLineSwitch",
+    "--enable-unsafe-extension-debugging",
+    ...(extensionPaths.length ? [`--load-extension=${extensionPaths.join(",")}`] : []),
+    // puppeteer-extra-plugin-stealth pose ce flag lui-même via son hook
+    // `beforeLaunch`, qui ne se déclenche jamais ici puisque Chrome est démarré
+    // par `spawnChrome()` et non par puppeteer (on se contente de `.connect()`
+    // dans cdpClient.js) — on le reproduit donc à la main.
+    ...(STEALTH_ENABLED ? ["--disable-blink-features=AutomationControlled"] : []),
+    "about:blank",
+  ];
+}
 
 export const CDP_BASE_URL = `http://${CDP_HOST}:${CDP_PORT}`;
 
@@ -100,15 +121,13 @@ function purgeStaleSingletonLock() {
 }
 
 let shuttingDown = false;
+let restarting = false;
+let signalsBound = false;
+let chromePathSaved = "";
+let chromeProc = null;
 
-export function spawnChrome(chromePath) {
-  mkdirSync(USER_DATA_DIR, { recursive: true });
-  purgeStaleSingletonLock();
-
-  const proc = spawn(chromePath, CHROME_ARGS, { stdio: ["ignore", "pipe", "pipe"] });
-
-  // Les dernières lignes de stderr, pour pouvoir expliquer une mort précoce
-  // au lieu de se contenter d'un code de sortie (« exit 127 » n'aide personne).
+function attachChromeProcess(proc, chromePath) {
+  chromeProc = proc;
   const stderrTail = [];
   proc.stdout.on("data", (d) => process.stdout.write(`[chrome] ${d}`));
   proc.stderr.on("data", (d) => {
@@ -118,36 +137,109 @@ export function spawnChrome(chromePath) {
   });
 
   proc.on("error", (err) => {
-    if (shuttingDown) return;
+    if (shuttingDown || restarting) return;
     console.error(explainChromeFailure(chromePath, err.code === "ENOENT" ? 127 : null, [err.message]));
     process.exit(1);
   });
 
   proc.on("exit", (code) => {
-    if (shuttingDown) return;
+    if (shuttingDown || restarting) return;
     console.error(explainChromeFailure(chromePath, code, stderrTail));
     process.exit(1);
   });
+}
 
-  // Sans ça, Ctrl+C sur le binaire laisse un Chrome orphelin (et son profil
-  // verrouillé) : dans le conteneur, Docker faisait le ménage pour nous.
-  const stop = (signal) => {
-    shuttingDown = true;
-    // On laisse Chrome mourir de sa belle mort : c'est comme ça qu'il retire
-    // lui-même son SingletonLock. Au-delà de 3s, tant pis (le purge au
-    // démarrage suivant rattrapera).
-    proc.once("exit", () => process.exit(0));
-    proc.kill(signal);
-    setTimeout(() => process.exit(0), 3000).unref();
-  };
-  process.once("SIGINT", () => stop("SIGINT"));
-  process.once("SIGTERM", () => stop("SIGTERM"));
-  process.once("exit", () => {
-    shuttingDown = true;
-    proc.kill("SIGKILL");
-  });
+function stopChromeProcess(signal) {
+  shuttingDown = true;
+  const proc = chromeProc;
+  if (!proc || proc.exitCode !== null) {
+    process.exit(0);
+    return;
+  }
+  proc.once("exit", () => process.exit(0));
+  proc.kill(signal);
+  setTimeout(() => process.exit(0), 3000).unref();
+}
+
+export function spawnChrome(chromePath) {
+  chromePathSaved = chromePath;
+  mkdirSync(USER_DATA_DIR, { recursive: true });
+  purgeStaleSingletonLock();
+
+  const proc = spawn(chromePath, chromeArgs(), { stdio: ["ignore", "pipe", "pipe"] });
+  attachChromeProcess(proc, chromePath);
+
+  if (!signalsBound) {
+    signalsBound = true;
+    process.once("SIGINT", () => stopChromeProcess("SIGINT"));
+    process.once("SIGTERM", () => stopChromeProcess("SIGTERM"));
+    process.once("exit", () => {
+      shuttingDown = true;
+      try {
+        chromeProc?.kill("SIGKILL");
+      } catch {
+        // déjà mort
+      }
+    });
+  }
 
   return proc;
+}
+
+export async function restartChrome() {
+  if (!chromePathSaved) throw new Error("Chrome 尚未启动");
+  restarting = true;
+  try {
+    const proc = chromeProc;
+    if (proc && proc.exitCode === null) {
+      await new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          resolve();
+        };
+        if (proc.exitCode !== null) {
+          finish();
+          return;
+        }
+        proc.once("exit", finish);
+        killChromeTree(proc);
+        setTimeout(finish, 4000).unref();
+      });
+    }
+    chromeProc = null;
+    await waitUntilChromeGone(8000);
+    spawnChrome(chromePathSaved);
+    await waitForChrome(20000);
+  } finally {
+    restarting = false;
+  }
+}
+
+function killChromeTree(proc) {
+  if (platform() === "win32" && proc.pid) {
+    spawnSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], { windowsHide: true });
+    return;
+  }
+  try {
+    proc.kill("SIGTERM");
+  } catch {
+    // already gone
+  }
+}
+
+async function waitUntilChromeGone(timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${CDP_BASE_URL}/json/version`);
+      if (!res.ok) return;
+    } catch {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
 }
 
 function explainChromeFailure(chromePath, code, stderrTail) {

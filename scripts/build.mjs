@@ -38,7 +38,18 @@ if (spawnSync("bun", ["--version"], { stdio: "ignore" }).status !== 0) {
 // L'UI, transformée en module pour que le bundler l'embarque (voir src/assets.js).
 mkdirSync(generated, { recursive: true });
 const html = readFileSync(join(root, "src", "public", "index.html"), "utf8");
-writeFileSync(join(generated, "assets.js"), `export const INDEX_HTML = ${JSON.stringify(html)};\n`);
+const loginHtml = readFileSync(join(root, "src", "public", "login.html"), "utf8");
+const seatHtml = readFileSync(join(root, "src", "public", "seat.html"), "utf8");
+const adminHtml = readFileSync(join(root, "src", "public", "admin.html"), "utf8");
+const adminLoginHtml = readFileSync(join(root, "src", "public", "admin-login.html"), "utf8");
+writeFileSync(
+  join(generated, "assets.js"),
+  `export const INDEX_HTML = ${JSON.stringify(html)};\n` +
+    `export const LOGIN_HTML = ${JSON.stringify(loginHtml)};\n` +
+    `export const SEAT_HTML = ${JSON.stringify(seatHtml)};\n` +
+    `export const ADMIN_HTML = ${JSON.stringify(adminHtml)};\n` +
+    `export const ADMIN_LOGIN_HTML = ${JSON.stringify(adminLoginHtml)};\n`,
+);
 
 try {
   for (const target of targets) {
