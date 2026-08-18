@@ -87,17 +87,28 @@ async function tryActionOpenPopup(chromeId, popupUrl) {
   return waitForPopupTarget(popupUrl);
 }
 
-export function popupTabShimSource(openerUrl) {
+export function popupTabShimSource({ openerUrl = "", allowedUrls = [] } = {}) {
+  // allowedUrls：本席位（发起弹窗的座位）允许抓取的页面 URL 白名单。
+  // 多席位共享同一远程 Chrome 时，插件 chrome.tabs.query 会看到所有窗口的
+  // tab（含别的席位的页面）；用白名单把它们过滤掉，保证只抓自己席位的
+  // 页面，避免 A 抓取到 B 的数据。allowedUrls 为空时退化为原来的启发式。
   return `(() => {
     if (globalThis.__brTabShim) return true;
     globalThis.__brTabShim = true;
     const opener = ${JSON.stringify(openerUrl || "")};
+    const allowed = ${JSON.stringify(allowedUrls && Array.isArray(allowedUrls) ? allowedUrls.filter(Boolean) : [])};
+    const restrict = allowed.length > 0;
     const orig = chrome.tabs.query.bind(chrome.tabs);
     chrome.tabs.query = function (queryInfo, callback) {
       const q = Object.assign({}, queryInfo || {});
       if (!(q.currentWindow || q.lastFocusedWindow)) return orig(queryInfo, callback);
-      const finish = (tabs) => {
-        const list = tabs || [];
+            const finish = (tabs) => {
+        const list = (tabs || []).filter((t) => {
+          if (!t || !t.url) return false;
+          if (String(t.url).startsWith("chrome-extension:") || String(t.url).startsWith("chrome://")) return false;
+          if (restrict && !allowed.includes(t.url)) return false;
+          return true;
+        });
         const page = (t) => t && t.url && !String(t.url).startsWith("chrome-extension:") && !String(t.url).startsWith("chrome://");
         const match =
           (opener && list.find((t) => t.url === opener)) ||

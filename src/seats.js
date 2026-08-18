@@ -64,7 +64,30 @@ function emitSeatTabs(seatId) {
   seatEvents.emit("tabs-changed", { seatId });
 }
 
-export function adoptOpenedTarget(targetInfo) {
+// 本席位允许插件抓取的页面 URL 白名单：即该席位当前拥有的页面标签。
+// 多席位共享远程 Chrome 时，这是隔离「只能抓自己页面」依据。
+async function seatAllowedUrls(seatId) {
+  const tabs = await listSeatTabs(seatId);
+  const urls = tabs.map((t) => t.url).filter(Boolean);
+  return Array.from(new Set(urls));
+}
+
+// 最近「在线且活跃」的席位，用于无法从 openerId 可靠解析归属时，作为自动
+// 弹出 popup 的归属兜底（优先已连接、最近有操作的席位）。
+function mostRecentActiveSeat(excludeId) {
+  let best = null;
+  let bestAt = -1;
+  for (const [seatId, at] of lastActivity) {
+    if (seatId === excludeId) continue;
+    if (at > bestAt && seatToWs.has(seatId)) {
+      best = seatId;
+      bestAt = at;
+    }
+  }
+  return best;
+}
+
+export async function adoptOpenedTarget(targetInfo) {
   const targetId = targetInfo.targetId;
   if (!targetId || targetId === keeperId) return false;
   const url = targetInfo.url || "";
@@ -79,13 +102,15 @@ export function adoptOpenedTarget(targetInfo) {
       (pending.chromeId && url.startsWith(`chrome-extension://${pending.chromeId}/`) && isExtensionPopupUrl(url));
     if (!match) continue;
     pendingExtPopup.delete(seatId);
-    bindSeatPopup(seatId, targetId, pending);
+    await bindSeatPopup(seatId, targetId, pending);
     return true;
   }
   if (isExtensionPopupUrl(url)) {
-    const openerSeat = findSeatOwning(targetInfo.openerId);
-    if (openerSeat) {
-      bindSeatPopup(openerSeat, targetId, { openerId: targetInfo.openerId, openerUrl: "" });
+    // 归属优先级：openerId 可解析 → 否则取「最近在线活跃」席位，而非空着
+    // 不限范围。无论哪种，bindSeatPopup 都会用该席位白名单兜底，绝不跨席位抓取。
+    const ownerSeat = findSeatOwning(targetInfo.openerId) || mostRecentActiveSeat(targetInfo.openerId);
+    if (ownerSeat) {
+      await bindSeatPopup(ownerSeat, targetId, { openerId: targetInfo.openerId, openerUrl: "" });
       return true;
     }
   }
@@ -101,7 +126,7 @@ export function adoptOpenedTarget(targetInfo) {
   return true;
 }
 
-function bindSeatPopup(seatId, targetId, pending) {
+async function bindSeatPopup(seatId, targetId, pending) {
   if (!seatId || !targetId) return;
   if (seatPopup.get(seatId) === targetId) return;
   const prev = seatPopup.get(seatId);
@@ -110,30 +135,43 @@ function bindSeatPopup(seatId, targetId, pending) {
   }
   ownedSet(seatId).add(targetId);
   seatPopup.set(seatId, targetId);
+  // 白名单兜底：无论 popup 是手动打开还是自动弹出，都必须限定到该席位
+  // 自己的页面，否则 shim 不限制范围，插件会抓到别的席位的页面数据。
+  let allowedUrls = pending?.allowedUrls;
+  if (!allowedUrls || !Array.isArray(allowedUrls) || allowedUrls.length === 0) {
+    allowedUrls = await seatAllowedUrls(seatId);
+  }
+  const openerUrl = pending?.openerUrl || "";
+  if (openerUrl && !allowedUrls.includes(openerUrl)) allowedUrls.push(openerUrl);
   console.log(`Seat ${seatId} opened extension popup ${targetId}`);
   seatEvents.emit("popup-opened", {
     seatId,
     targetId,
-    openerId: pending.openerId || seatToTab.get(seatId) || null,
-    openerUrl: pending.openerUrl || "",
+    openerId: pending?.openerId || seatToTab.get(seatId) || null,
+    openerUrl,
+    allowedUrls,
   });
 }
 
 export async function openSeatExtensionPopup(seatId, ext, openerTargetId) {
   if (!ext?.popupUrl) return null;
+  const openerUrl = openerTargetId ? await targetUrl(openerTargetId) : "";
+  const owned = await seatAllowedUrls(seatId);
+  if (openerUrl && !owned.includes(openerUrl)) owned.push(openerUrl);
   pendingExtPopup.set(seatId, {
     chromeId: ext.chromeId || "",
     popupUrl: ext.popupUrl,
     openerId: openerTargetId,
-    openerUrl: openerTargetId ? await targetUrl(openerTargetId) : "",
+    openerUrl,
+    allowedUrls: owned,
     at: Date.now(),
   });
-  try {
+    try {
     const id = await openExtensionPopup(ext, openerTargetId);
     const pending = pendingExtPopup.get(seatId);
     if (id && pending) {
       pendingExtPopup.delete(seatId);
-      bindSeatPopup(seatId, id, pending);
+      await bindSeatPopup(seatId, id, pending);
     }
     return id;
   } catch (err) {
@@ -180,10 +218,10 @@ function onTargetDestroyed(targetId) {
 
 export async function startSeatTargetWatch() {
   await watchPageTargets({
-    onCreated: (info) => adoptOpenedTarget(info),
+    onCreated: (info) => adoptOpenedTarget(info).catch((err) => console.warn("adopt target:", err.message)),
     onDestroyed: onTargetDestroyed,
     onChanged: (info) => {
-      if (!findSeatOwning(info.targetId)) adoptOpenedTarget(info);
+      if (!findSeatOwning(info.targetId)) adoptOpenedTarget(info).catch((err) => console.warn("adopt target:", err.message));
       const seatId = findSeatOwning(info.targetId);
       if (seatId) emitSeatTabs(seatId);
     },

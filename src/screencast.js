@@ -43,6 +43,7 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
   let popupId = null;
   let popupMsgId = 0;
   let popupOpenerUrl = "";
+  let popupAllowedUrls = [];
   const popupPending = new Map();
 
   viewedTabs.add(initialTargetId);
@@ -202,11 +203,12 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
     }
   }
 
-  function attachPopup(id, openerUrl) {
+    function attachPopup(id, openerUrl, allowedUrls = []) {
     if (!id || id === popupId) return;
     detachPopup();
     popupId = id;
     popupOpenerUrl = openerUrl || popupOpenerUrl;
+    popupAllowedUrls = Array.isArray(allowedUrls) ? allowedUrls.filter(Boolean) : [];
     popupWs = new WebSocket(`ws://${CDP_WS_HOST}/devtools/page/${id}`, {
       maxPayload: 8 * 1024 * 1024,
       perMessageDeflate: false,
@@ -216,7 +218,7 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
       popupSend("Runtime.enable");
       const inject = () =>
         popupSend("Runtime.evaluate", {
-          expression: popupTabShimSource(popupOpenerUrl),
+          expression: popupTabShimSource({ openerUrl: popupOpenerUrl, allowedUrls: popupAllowedUrls }),
           returnByValue: true,
         });
       inject();
@@ -260,7 +262,7 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
       }
       if (msg.method === "Page.frameNavigated" && !msg.params?.frame?.parentId) {
         popupSend("Runtime.evaluate", {
-          expression: popupTabShimSource(popupOpenerUrl),
+          expression: popupTabShimSource({ openerUrl: popupOpenerUrl, allowedUrls: popupAllowedUrls }),
           returnByValue: true,
         });
       }
@@ -467,7 +469,7 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
 
   function onPopupOpened(evt) {
     if (evt.seatId !== owner) return;
-    attachPopup(evt.targetId, evt.openerUrl);
+    attachPopup(evt.targetId, evt.openerUrl, evt.allowedUrls);
   }
 
   function onPopupClosed(evt) {
@@ -555,13 +557,21 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
       // 管理员看席位已在用的标签时，不要改视口，否则会和席位互相把页面拉大拉小。
       if (!seatId && findSeatOwning(targetId)) return;
       lastSize = next;
-      sendRaw("Emulation.setDeviceMetricsOverride", {
+            sendRaw("Emulation.setDeviceMetricsOverride", {
         width: lastSize.width,
         height: lastSize.height,
         deviceScaleFactor: 1,
         mobile: false,
       });
       sendRaw("Page.startScreencast", castParams());
+    } else if (msg.type === "insert-text" && typeof msg.text === "string" && msg.text) {
+      // 中文字符串输入：来自前端隐藏 IME 载体合成后的文本（见 seat.html 的
+      // compositionend）。Input.insertText 会把这段文本放进「当前聚焦的
+      // 元素」——用户此前已点击过远程输入框（mousedown 已转发使其聚焦），
+      // 所以自然落到那个输入框里。这是唯一能走 IME 合成中文的路：逐键
+      // 转发只传按键码，不经任何输入法。
+      touch();
+      send("Input.insertText", { text: msg.text });
     } else {
       touch();
       if (msg.type === "mouseDown") {
