@@ -181,6 +181,8 @@
     box-shadow: 0 0 0 1px #000, 0 20px 60px -20px #000c;
     outline: none;
     cursor: default;
+    touch-action: none;
+    user-select: none;
   }
   #empty, #loading {
     color: var(--bar-fg-dim);
@@ -324,6 +326,8 @@
         canvas.width = w;
         canvas.height = h;
       }
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
       ctx.drawImage(frameImg, 0, 0, canvas.width, canvas.height);
     };
 
@@ -409,6 +413,11 @@
       };
       socket.onmessage = (ev) => {
         const msg = JSON.parse(ev.data);
+        if (msg.type === "clipboard-text") {
+          const text = msg.text || msg.href || "";
+          if (text) writeLocalClipboard(text);
+          return;
+        }
         if (htmlSelect.handleMessage(msg) || remoteDialogs.handleMessage(msg) || extPopup.handleMessage(msg)) return;
         if (msg.type === "frame") frameImg.src = "data:image/jpeg;base64," + msg.data;
         if (msg.type === "navigated" && document.activeElement !== addressInput) addressInput.value = addressValueFor(msg.url);
@@ -587,36 +596,23 @@
     }
 
     function remoteCoords(e) {
-      const scaleX = canvas.width / canvas.clientWidth;
-      const scaleY = canvas.height / canvas.clientHeight;
-      return { x: e.offsetX * scaleX, y: e.offsetY * scaleY };
+      const rect = canvas.getBoundingClientRect();
+      return { x: e.clientX - rect.left, y: e.clientY - rect.top };
     }
 
-    const BUTTON_NAMES = ["left", "middle", "right"];
-
-    canvas.addEventListener("mousedown", (e) => {
-      canvas.focus();
-      const { x, y } = remoteCoords(e);
-      sendInput({ type: "mouseDown", x, y, button: BUTTON_NAMES[e.button] || "left", buttons: e.buttons, modifiers: modifiersOf(e) });
-    });
-    canvas.addEventListener("mouseup", (e) => {
-      const { x, y } = remoteCoords(e);
-      sendInput({ type: "mouseUp", x, y, button: BUTTON_NAMES[e.button] || "left", buttons: e.buttons, modifiers: modifiersOf(e) });
-    });
-    let lastMove = 0;
-    canvas.addEventListener("mousemove", (e) => {
-      const now = performance.now();
-      if (now - lastMove < 30) return;
-      lastMove = now;
-      const { x, y } = remoteCoords(e);
-      sendInput({ type: "mouseMove", x, y, buttons: e.buttons, modifiers: modifiersOf(e) });
-    });
     canvas.addEventListener("wheel", (e) => {
       e.preventDefault();
       const { x, y } = remoteCoords(e);
       sendInput({ type: "wheel", x, y, deltaX: e.deltaX, deltaY: e.deltaY, modifiers: modifiersOf(e) });
     }, { passive: false });
     canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    installRemotePointer({
+      canvas,
+      sendEvent: sendInput,
+      onPointerDown() {
+        canvas.focus();
+      },
+    });
 
     // --- Forward clavier ---
     const SPECIAL_TEXT = { Enter: "\r", Tab: "\t" };
@@ -632,10 +628,20 @@
       };
     }
     canvas.addEventListener("keydown", (e) => {
+      const chord = remoteClipboardChord(e);
+      if (chord) {
+        e.preventDefault();
+        sendNav({ type: "copy-selection", where: "page", cut: chord === "cut" });
+        return;
+      }
       e.preventDefault();
       sendInput(keyMsg("keyDown", e));
     });
     canvas.addEventListener("keyup", (e) => {
+      if (remoteClipboardChord(e)) {
+        e.preventDefault();
+        return;
+      }
       e.preventDefault();
       sendInput(keyMsg("keyUp", e));
     });

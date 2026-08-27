@@ -27,6 +27,9 @@ import {
   updateUserPassword,
   deleteUser,
   updateAdminPassword,
+  listDisplayPresets,
+  getDisplaySettings,
+  setDisplayPreset,
 } from "./dataStore.js";
 import {
   listInstalledExtensions,
@@ -253,6 +256,22 @@ export async function handleAppRoute(req, res, pathname) {
       const { password } = await readBody(req);
       updateAdminPassword(password);
       return sendJson(res, 200, { ok: true });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (req.method === "GET" && pathname === "/api/admin/display") {
+    if (!requireAdmin(req, res)) return;
+    return sendJson(res, 200, { current: getDisplaySettings(), presets: listDisplayPresets() });
+  }
+
+  if (req.method === "POST" && pathname === "/api/admin/display") {
+    if (!requireAdmin(req, res)) return;
+    try {
+      const { preset } = await readBody(req);
+      const current = setDisplayPreset(preset);
+      return sendJson(res, 200, { current, presets: listDisplayPresets() });
     } catch (err) {
       return sendJson(res, 400, { error: err.message });
     }

@@ -5,6 +5,96 @@
     return wrap.firstElementChild;
   }
 
+  const BUTTON_NAMES = ["left", "middle", "right"];
+
+  global.installRemotePointer = function installRemotePointer({ canvas, sendEvent, onPointerDown }) {
+    let lastHoverAt = 0;
+    let dragging = false;
+    let lastClickAt = 0;
+    let lastClickX = 0;
+    let lastClickY = 0;
+    let clickCount = 1;
+
+    function modifiersOf(e) {
+      return { alt: e.altKey, ctrl: e.ctrlKey, meta: e.metaKey, shift: e.shiftKey };
+    }
+    function coords(e) {
+      const rect = canvas.getBoundingClientRect();
+      return {
+        x: e.clientX - rect.left,
+        y: e.clientY - rect.top,
+      };
+    }
+
+    canvas.addEventListener("pointerdown", (e) => {
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      e.preventDefault();
+      dragging = true;
+      const { x, y } = coords(e);
+      const now = performance.now();
+      if (now - lastClickAt < 400 && Math.hypot(x - lastClickX, y - lastClickY) < 8) {
+        clickCount = Math.min(clickCount + 1, 3);
+      } else {
+        clickCount = 1;
+      }
+      lastClickAt = now;
+      lastClickX = x;
+      lastClickY = y;
+      if (onPointerDown) onPointerDown(e);
+      sendEvent({
+        type: "mouseDown",
+        x,
+        y,
+        button: BUTTON_NAMES[e.button] || "left",
+        buttons: e.buttons || 1,
+        clickCount,
+        modifiers: modifiersOf(e),
+      });
+    });
+    canvas.addEventListener("pointermove", (e) => {
+      if (!dragging && !e.buttons) {
+        const now = performance.now();
+        if (now - lastHoverAt < 24) return;
+        lastHoverAt = now;
+      }
+      const { x, y } = coords(e);
+      sendEvent({
+        type: "mouseMove",
+        x,
+        y,
+        button: e.buttons & 1 ? "left" : "none",
+        buttons: e.buttons,
+        modifiers: modifiersOf(e),
+      });
+    });
+    function endPointer(e) {
+      if (!dragging && e.type === "pointercancel") return;
+      dragging = false;
+      e.preventDefault();
+      const { x, y } = coords(e);
+      sendEvent({
+        type: "mouseUp",
+        x,
+        y,
+        button: BUTTON_NAMES[e.button] || "left",
+        buttons: e.buttons,
+        clickCount,
+        modifiers: modifiersOf(e),
+      });
+      try {
+        if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+    }
+    canvas.addEventListener("pointerup", endPointer);
+    canvas.addEventListener("pointercancel", endPointer);
+  };
+
   global.installRemoteDialogs = function installRemoteDialogs({ uploadUrl, send }) {
     if (!document.getElementById("br-dialog-style")) {
       const style = document.createElement("style");
@@ -227,7 +317,10 @@
           width: 28px; height: 28px; border-radius: 8px; cursor: pointer;
         }
         #br-ext-popup .bar button:hover { background: #2c2c2e; }
-        #br-ext-popup canvas { width: 100%; height: 560px; display: block; background: #fff; }
+        #br-ext-popup canvas {
+          width: 100%; height: 560px; display: block; background: #fff;
+          touch-action: none; user-select: none; outline: none;
+        }
       `;
       document.head.appendChild(style);
     }
@@ -246,8 +339,8 @@
       if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
         canvas.width = img.naturalWidth;
         canvas.height = img.naturalHeight;
-        canvas.style.height = Math.round(img.naturalHeight) + "px";
       }
+      canvas.style.height = "560px";
       ctx.drawImage(img, 0, 0);
     };
     box.querySelector("#br-ext-popup-x").addEventListener("click", () => {
@@ -255,43 +348,45 @@
       box.classList.remove("open");
     });
     function remoteCoords(e) {
-      const scaleX = canvas.width / canvas.clientWidth;
-      const scaleY = canvas.height / canvas.clientHeight;
-      return { x: e.offsetX * scaleX, y: e.offsetY * scaleY };
+      const rect = canvas.getBoundingClientRect();
+      return { x: e.clientX - rect.left, y: e.clientY - rect.top };
     }
-    const BUTTON_NAMES = ["left", "middle", "right"];
     function modifiersOf(e) {
       return { alt: e.altKey, ctrl: e.ctrlKey, meta: e.metaKey, shift: e.shiftKey };
     }
     function sendEvt(event) {
       send({ type: "popup-input", event });
     }
-    canvas.addEventListener("mousedown", (e) => {
-      canvas.focus();
-      const { x, y } = remoteCoords(e);
-      sendEvt({ type: "mouseDown", x, y, button: BUTTON_NAMES[e.button] || "left", buttons: e.buttons, modifiers: modifiersOf(e) });
-    });
-    canvas.addEventListener("mouseup", (e) => {
-      const { x, y } = remoteCoords(e);
-      sendEvt({ type: "mouseUp", x, y, button: BUTTON_NAMES[e.button] || "left", buttons: e.buttons, modifiers: modifiersOf(e) });
-    });
-    canvas.addEventListener("mousemove", (e) => {
-      const { x, y } = remoteCoords(e);
-      sendEvt({ type: "mouseMove", x, y, buttons: e.buttons, modifiers: modifiersOf(e) });
-    });
     canvas.addEventListener("wheel", (e) => {
       e.preventDefault();
       const { x, y } = remoteCoords(e);
       sendEvt({ type: "wheel", x, y, deltaX: e.deltaX, deltaY: e.deltaY, modifiers: modifiersOf(e) });
     }, { passive: false });
     canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    global.installRemotePointer({
+      canvas,
+      sendEvent: sendEvt,
+      onPointerDown() {
+        canvas.focus();
+      },
+    });
     const SPECIAL_TEXT = { Enter: "\r", Tab: "\t" };
     canvas.addEventListener("keydown", (e) => {
+      const chord = global.remoteClipboardChord(e);
+      if (chord) {
+        e.preventDefault();
+        send({ type: "copy-selection", where: "popup", cut: chord === "cut" });
+        return;
+      }
       e.preventDefault();
       const text = e.key.length === 1 ? e.key : SPECIAL_TEXT[e.key];
       sendEvt({ type: "keyDown", key: e.key, code: e.code, keyCode: e.keyCode, text, modifiers: modifiersOf(e) });
     });
     canvas.addEventListener("keyup", (e) => {
+      if (global.remoteClipboardChord(e)) {
+        e.preventDefault();
+        return;
+      }
       e.preventDefault();
       sendEvt({ type: "keyUp", key: e.key, code: e.code, keyCode: e.keyCode, modifiers: modifiersOf(e) });
     });
@@ -301,7 +396,7 @@
           box.classList.add("open");
           canvas.width = msg.width || 400;
           canvas.height = msg.height || 560;
-          canvas.style.height = canvas.height + "px";
+          canvas.style.height = (msg.height || 560) + "px";
           return true;
         }
         if (msg.type === "popup-frame") {
@@ -361,8 +456,8 @@
         const canvas = typeof getCanvas === "function" ? getCanvas(msg.where) : null;
         const rect = msg.rect || { x: 0, y: 0, width: 200, height: 32 };
         const cr = canvas && canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { left: 24, top: 80, width: 400, height: 560 };
-        const scaleX = canvas && canvas.width ? cr.width / canvas.width : 1;
-        const scaleY = canvas && canvas.height ? cr.height / canvas.height : 1;
+        const scaleX = canvas && canvas.clientWidth ? cr.width / canvas.clientWidth : 1;
+        const scaleY = canvas && canvas.clientHeight ? cr.height / canvas.clientHeight : 1;
         menu.innerHTML = "";
         const options = msg.options || [];
         if (!options.length) {
@@ -393,5 +488,40 @@
         return true;
       },
     };
+  };
+  global.writeLocalClipboard = async function writeLocalClipboard(text) {
+    const value = String(text || "");
+    if (!value) return false;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(value);
+        return true;
+      }
+    } catch {
+      // 无权限时改用隐藏文本框
+    }
+    const ta = document.createElement("textarea");
+    ta.value = value;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;left:-9999px;top:0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    }
+    ta.remove();
+    return ok;
+  };
+
+  global.remoteClipboardChord = function remoteClipboardChord(e) {
+    if (e.altKey) return "";
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.shiftKey && e.key.toLowerCase() === "c") return "copy";
+    if (mod && !e.shiftKey && e.key === "Insert") return "copy";
+    if (mod && !e.shiftKey && e.key.toLowerCase() === "x") return "cut";
+    return "";
   };
 })(window);
