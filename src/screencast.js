@@ -1,3 +1,4 @@
+
 import WebSocket from "ws";
 import { CDP_BASE_URL } from "./chrome.js";
 import { closeTab, openTab } from "./cdpClient.js";
@@ -267,10 +268,30 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
         });
       }
     });
-    popupWs.on("close", () => {
+        popupWs.on("close", () => {
       if (popupId === id) {
         popupWs = null;
         popupId = null;
+        popupPending.clear();
+        if (clientWs.readyState === clientWs.OPEN) {
+          clientWs.send(JSON.stringify({ type: "popup-close" }));
+        }
+      }
+    });
+    // 重要：popupWs 连接失败（如该 target 已销毁，CDP 返回 500）必须消除，
+    // 否则 ws 库会抛未捕获 'error' 事件导致整个 Node 进程崩溃。这里记录日志
+    // 并清理状态，避免连接悬挂。
+    popupWs.on("error", (err) => {
+      console.warn(`popup ws connect error (${id}):`, err.message);
+      try {
+        popupWs.close();
+      } catch {
+        // ignore
+      }
+      if (popupId === id) {
+        popupWs = null;
+        popupId = null;
+        popupPending.clear();
         if (clientWs.readyState === clientWs.OPEN) {
           clientWs.send(JSON.stringify({ type: "popup-close" }));
         }
