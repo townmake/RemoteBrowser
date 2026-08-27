@@ -63,7 +63,7 @@ function chromeArgs() {
     "--remote-allow-origins=*",
     `--user-data-dir=${USER_DATA_DIR}`,
     "--enable-unsafe-swiftshader",
-    "--window-size=1280,800",
+    "--window-size=1920,1080",
     // 多席位会同时投屏后台窗口：关掉后台节流/遮挡，否则被挡住的窗口不出画面。
     "--disable-backgrounding-occluded-windows",
     "--disable-renderer-backgrounding",

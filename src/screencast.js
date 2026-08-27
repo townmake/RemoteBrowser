@@ -7,11 +7,11 @@ import { getNewTabUrl } from "./profileUi.js";
 import { seatEvents, listSeatTabs, selectSeatTab, seatOwnsTab, findSeatOwning, resolveSeatTab, touchSeat, openSeatExtensionPopup, openSeatHomeTab } from "./seats.js";
 import { registerFileChooser, cancelFileChooser, clearChoosersForOwner } from "./fileChooser.js";
 import { popupTabShimSource, inspectSelectSource, applySelectSource, POPUP_WIDTH, POPUP_HEIGHT } from "./extensionPopup.js";
+import { getDisplaySettings, displayEvents } from "./dataStore.js";
 
 const CDP_WS_HOST = new URL(CDP_BASE_URL).host;
 
-const MAX_BUFFERED_BYTES = 1024 * 1024;
-const CAST_QUALITY = 80;
+const MAX_BUFFERED_BYTES = 2.5 * 1024 * 1024;
 export const IDLE_CLOSE_CODE = 4002;
 
 const viewedTabs = new Set();
@@ -46,6 +46,8 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
   let popupOpenerUrl = "";
   let popupAllowedUrls = [];
   const popupPending = new Map();
+  let lastPointer = { x: 0, y: 0 };
+  let lastPopupPointer = { x: 0, y: 0 };
 
   viewedTabs.add(initialTargetId);
 
@@ -94,11 +96,51 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
     clientWs.send(`{"type":"frame","data":"${data}"}`);
   }
 
+  function castQuality() {
+    return getDisplaySettings().quality;
+  }
+
+  function castScale() {
+    return getDisplaySettings().scale;
+  }
+
+  function applyViewport() {
+    if (!lastSize) return;
+    sendRaw("Emulation.setDeviceMetricsOverride", {
+      width: lastSize.width,
+      height: lastSize.height,
+      deviceScaleFactor: castScale(),
+      mobile: false,
+    });
+    sendRaw("Page.startScreencast", castParams());
+  }
+
+  function onDisplayChanged() {
+    applyViewport();
+    if (popupWs && popupWs.readyState === WebSocket.OPEN) {
+      const scale = castScale();
+      popupSend("Emulation.setDeviceMetricsOverride", {
+        width: POPUP_WIDTH,
+        height: POPUP_HEIGHT,
+        deviceScaleFactor: scale,
+        mobile: false,
+      });
+      popupSend("Page.startScreencast", {
+        format: "jpeg",
+        quality: castQuality(),
+        everyNthFrame: 1,
+        maxWidth: Math.round(POPUP_WIDTH * scale),
+        maxHeight: Math.round(POPUP_HEIGHT * scale),
+      });
+    }
+  }
+
   function castParams() {
-    const params = { format: "jpeg", quality: CAST_QUALITY, everyNthFrame: 1 };
+    const scale = castScale();
+    const params = { format: "jpeg", quality: castQuality(), everyNthFrame: 1 };
     if (lastSize?.width > 0 && lastSize?.height > 0) {
-      params.maxWidth = lastSize.width;
-      params.maxHeight = lastSize.height;
+      params.maxWidth = Math.round(lastSize.width * scale);
+      params.maxHeight = Math.round(lastSize.height * scale);
     }
     return params;
   }
@@ -112,10 +154,10 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
     if (!lastSize) return;
     const shot = await send("Page.captureScreenshot", {
       format: "jpeg",
-      quality: CAST_QUALITY,
+      quality: castQuality(),
       fromSurface: true,
       clip: lastSize
-        ? { x: 0, y: 0, width: lastSize.width, height: lastSize.height, scale: 1 }
+        ? { x: 0, y: 0, width: lastSize.width, height: lastSize.height, scale: castScale() }
         : undefined,
     });
     if (shot?.data) emitFrame(shot.data);
@@ -178,11 +220,63 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
 
   async function maybeOpenHtmlSelect(where, x, y) {
     const expression = inspectSelectSource(x, y);
-    const hit = where === "popup" ? await popupEvaluate(expression) : (await send("Runtime.evaluate", { expression, returnByValue: true }))?.result?.value;
+    const hit = where === "popup"
+      ? await popupEvaluate(expression, 400)
+      : (await send("Runtime.evaluate", { expression, returnByValue: true }, 400))?.result?.value;
     const data = evalSelectResult(hit);
     if (!data) return false;
     if (clientWs.readyState === clientWs.OPEN) {
       clientWs.send(JSON.stringify({ type: "html-select", where, ...data }));
+    }
+    return true;
+  }
+
+  // 点 <select> 前要先探测，但不能卡住 mouseDown：否则拖动事件会先到，
+  // 远程页面收不到「按下后拖动」，文字选不中。按下后先排队，一旦移动超过
+  // 阈值就当作拖选，立刻按顺序发给 Chrome。
+  const DRAG_SELECT_PX = 4;
+  const mouseGates = { page: null, popup: null };
+
+  function mouseMovedEnough(a, b) {
+    return Math.hypot((b.x || 0) - (a.x || 0), (b.y || 0) - (a.y || 0)) >= DRAG_SELECT_PX;
+  }
+
+  function flushMouseGate(gate) {
+    for (const ev of gate.queue) dispatchInput(gate.sendFn, ev);
+  }
+
+  function routeMouse(where, msg, sendFn) {
+    const isMouse = msg.type === "mouseDown" || msg.type === "mouseMove" || msg.type === "mouseUp";
+    if (!isMouse) return false;
+    let gate = mouseGates[where];
+    if (msg.type === "mouseDown") {
+      if (gate) {
+        gate.cancelled = true;
+        flushMouseGate(gate);
+        mouseGates[where] = null;
+      }
+      gate = { where, queue: [msg], sendFn, cancelled: false };
+      mouseGates[where] = gate;
+      maybeOpenHtmlSelect(where, msg.x, msg.y)
+        .then((opened) => {
+          if (gate.cancelled) return;
+          if (mouseGates[where] === gate) mouseGates[where] = null;
+          if (opened) return;
+          flushMouseGate(gate);
+        })
+        .catch(() => {
+          if (gate.cancelled) return;
+          if (mouseGates[where] === gate) mouseGates[where] = null;
+          flushMouseGate(gate);
+        });
+      return true;
+    }
+    if (!gate) return false;
+    gate.queue.push(msg);
+    if (mouseMovedEnough(gate.queue[0], msg)) {
+      gate.cancelled = true;
+      mouseGates[where] = null;
+      flushMouseGate(gate);
     }
     return true;
   }
@@ -227,15 +321,15 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
       popupSend("Emulation.setDeviceMetricsOverride", {
         width: POPUP_WIDTH,
         height: POPUP_HEIGHT,
-        deviceScaleFactor: 1,
+        deviceScaleFactor: castScale(),
         mobile: false,
       });
       popupSend("Page.startScreencast", {
         format: "jpeg",
-        quality: CAST_QUALITY,
+        quality: castQuality(),
         everyNthFrame: 1,
-        maxWidth: POPUP_WIDTH,
-        maxHeight: POPUP_HEIGHT,
+        maxWidth: Math.round(POPUP_WIDTH * castScale()),
+        maxHeight: Math.round(POPUP_HEIGHT * castScale()),
       });
       if (clientWs.readyState === clientWs.OPEN) {
         clientWs.send(JSON.stringify({ type: "popup-open", width: POPUP_WIDTH, height: POPUP_HEIGHT }));
@@ -311,6 +405,7 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
       switching = false;
       reconnectAttempts = 0;
       sendRaw("Page.enable");
+      sendRaw("Runtime.enable");
       sendRaw("DOM.enable");
       sendRaw("Page.setInterceptFileChooserDialog", { enabled: true });
       await wakePage();
@@ -321,14 +416,7 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
         sendRaw("Page.setWebLifecycleState", { state: "active" });
         sendRaw("Page.getLayoutMetrics");
       }, 8000);
-      if (lastSize) {
-        sendRaw("Emulation.setDeviceMetricsOverride", {
-          width: lastSize.width,
-          height: lastSize.height,
-          deviceScaleFactor: 1,
-          mobile: false,
-        });
-      }
+      if (lastSize) applyViewport();
       pushTabs();
       if (seatId && !openedHome) {
         openedHome = true;
@@ -501,6 +589,7 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
 
   seatEvents.on("popup-opened", onPopupOpened);
   seatEvents.on("popup-closed", onPopupClosed);
+  displayEvents.on("changed", onDisplayChanged);
   if (seatId) {
     seatEvents.on("retarget", onRetarget);
     seatEvents.on("tabs-changed", onTabsChanged);
@@ -515,6 +604,9 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
       msg = JSON.parse(raw);
     } catch {
       return;
+    }
+    if (typeof msg.x === "number" && typeof msg.y === "number") {
+      lastPointer = { x: msg.x, y: msg.y };
     }
     if (msg.type === "back" || msg.type === "forward") {
       touch();
@@ -557,12 +649,10 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
     } else if (msg.type === "popup-input" && msg.event) {
       touch();
       const ev = msg.event;
-      if (ev.type === "mouseDown") {
-        maybeOpenHtmlSelect("popup", ev.x, ev.y).then((opened) => {
-          if (!opened) dispatchInput(popupSend, ev);
-        });
-        return;
+      if (typeof ev.x === "number" && typeof ev.y === "number") {
+        lastPopupPointer = { x: ev.x, y: ev.y };
       }
+      if (routeMouse("popup", ev, popupSend)) return;
       dispatchInput(popupSend, ev);
     } else if (msg.type === "file-chooser-cancel" && msg.id) {
       cancelFileChooser(msg.id, owner);
@@ -578,13 +668,7 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
       // 管理员看席位已在用的标签时，不要改视口，否则会和席位互相把页面拉大拉小。
       if (!seatId && findSeatOwning(targetId)) return;
       lastSize = next;
-            sendRaw("Emulation.setDeviceMetricsOverride", {
-        width: lastSize.width,
-        height: lastSize.height,
-        deviceScaleFactor: 1,
-        mobile: false,
-      });
-      sendRaw("Page.startScreencast", castParams());
+      applyViewport();
     } else if (msg.type === "insert-text" && typeof msg.text === "string" && msg.text) {
       // 中文字符串输入：来自前端隐藏 IME 载体合成后的文本（见 seat.html 的
       // compositionend）。Input.insertText 会把这段文本放进「当前聚焦的
@@ -593,14 +677,27 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
       // 转发只传按键码，不经任何输入法。
       touch();
       send("Input.insertText", { text: msg.text });
+    } else if (msg.type === "copy-selection") {
+      // 投屏页上的 Ctrl+C 进不了操作端剪贴板（按键只会复制到服务器）。
+      // 这里读远程页面选区（含输入框、链接 href），再发回给席位页写入本机。
+      touch();
+      readRemoteSelection(
+        msg.where === "popup" ? popupEvaluate : null,
+        send,
+        msg.where === "popup" ? lastPopupPointer : lastPointer,
+      )
+        .then(async (payload) => {
+          if (clientWs.readyState === clientWs.OPEN) {
+            clientWs.send(JSON.stringify({ type: "clipboard-text", text: payload.text, href: payload.href }));
+          }
+          if (msg.cut && (payload.text || payload.href)) {
+            await deleteRemoteSelection(msg.where === "popup" ? popupEvaluate : null, send);
+          }
+        })
+        .catch((err) => console.warn("copy-selection:", err.message));
     } else {
       touch();
-      if (msg.type === "mouseDown") {
-        maybeOpenHtmlSelect("page", msg.x, msg.y).then((opened) => {
-          if (!opened) dispatchInput(sendRaw, msg);
-        });
-        return;
-      }
+      if (routeMouse("page", msg, sendRaw)) return;
       dispatchInput(sendRaw, msg);
     }
   });
@@ -610,6 +707,7 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
     viewedTabs.delete(targetId);
     seatEvents.off("popup-opened", onPopupOpened);
     seatEvents.off("popup-closed", onPopupClosed);
+    displayEvents.off("changed", onDisplayChanged);
     if (seatId) {
       seatEvents.off("retarget", onRetarget);
       seatEvents.off("tabs-changed", onTabsChanged);
@@ -639,6 +737,149 @@ async function navigateHistory(send, direction) {
   if (entry) send("Page.navigateToHistoryEntry", { entryId: entry.id });
 }
 
+const CLIPBOARD_MAX = 2 * 1024 * 1024;
+
+function clipClipboardText(value) {
+  const text = String(value || "");
+  return text.length > CLIPBOARD_MAX ? text.slice(0, CLIPBOARD_MAX) : text;
+}
+
+// 在远程页面里取样：选中的文字、输入框选区、选区所在链接的 href。
+// 函数体会被 toString 后丢进 Runtime.evaluate，不能引用外部变量。
+function remoteSelectionSnapshot() {
+  function hrefFromSel(sel) {
+    if (!sel || !sel.rangeCount) return "";
+    try {
+      const node = sel.getRangeAt(0).commonAncestorContainer;
+      const el = node.nodeType === 1 ? node : node.parentElement;
+      const a = el && el.closest && el.closest("a[href]");
+      return a && a.href ? String(a.href) : "";
+    } catch {
+      return "";
+    }
+  }
+  function fromFocused(el) {
+    if (!el) return { text: "", href: "" };
+    try {
+      if (typeof el.selectionStart === "number" && typeof el.value === "string" && el.selectionStart !== el.selectionEnd) {
+        return { text: el.value.slice(el.selectionStart, el.selectionEnd), href: "" };
+      }
+      const a = el.tagName === "A" ? el : (el.closest && el.closest("a[href]"));
+      if (a && a.href) return { text: "", href: String(a.href) };
+    } catch {
+      // ignore
+    }
+    return { text: "", href: "" };
+  }
+  function fromRoot(root) {
+    if (!root) return { text: "", href: "" };
+    try {
+      const sel = root.getSelection ? root.getSelection() : null;
+      const text = sel ? String(sel.toString()) : "";
+      const href = hrefFromSel(sel);
+      if (text) return { text, href };
+      const focused = fromFocused(root.activeElement);
+      if (focused.text || focused.href) return focused;
+      const ae = root.activeElement;
+      if (ae && ae.shadowRoot) {
+        const inner = fromRoot(ae.shadowRoot);
+        if (inner.text || inner.href) return inner;
+      }
+    } catch {
+      // ignore
+    }
+    return { text: "", href: "" };
+  }
+  function walk(win) {
+    try {
+      const got = fromRoot(win.document);
+      if (got.text || got.href) return got;
+      for (let i = 0; i < win.frames.length; i++) {
+        const inner = walk(win.frames[i]);
+        if (inner && (inner.text || inner.href)) return inner;
+      }
+    } catch {
+      // 跨域 iframe 读不到选区
+    }
+    return { text: "", href: "" };
+  }
+  return walk(window);
+}
+
+function remoteDeleteSelection() {
+  function delIn(doc) {
+    if (!doc) return false;
+    const el = doc.activeElement;
+    if (!el) return false;
+    try {
+      if ((el.tagName === "INPUT" || el.tagName === "TEXTAREA") && typeof el.selectionStart === "number" && el.selectionStart !== el.selectionEnd) {
+        const start = el.selectionStart;
+        el.value = el.value.slice(0, start) + el.value.slice(el.selectionEnd);
+        el.selectionStart = el.selectionEnd = start;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        return true;
+      }
+      if (el.isContentEditable) {
+        doc.execCommand("delete");
+        return true;
+      }
+      if (el.shadowRoot) return delIn(el.shadowRoot);
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+  function walk(win) {
+    try {
+      if (delIn(win.document)) return true;
+      for (let i = 0; i < win.frames.length; i++) {
+        if (walk(win.frames[i])) return true;
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+  return walk(window);
+}
+
+const SELECTION_EXPRESSION = `(${remoteSelectionSnapshot.toString()})()`;
+const DELETE_SELECTION_EXPRESSION = `(${remoteDeleteSelection.toString()})()`;
+
+function remoteLinkAtPoint(x, y) {
+  try {
+    const el = document.elementFromPoint(x, y);
+    const a = el && el.closest && el.closest("a[href]");
+    return a && a.href ? String(a.href) : "";
+  } catch {
+    return "";
+  }
+}
+
+async function readRemoteSelection(popupEvaluate, send, point) {
+  const value = popupEvaluate
+    ? await popupEvaluate(SELECTION_EXPRESSION)
+    : (await send("Runtime.evaluate", { expression: SELECTION_EXPRESSION, returnByValue: true }))?.result?.value;
+  let text = clipClipboardText(value && value.text);
+  let href = clipClipboardText(value && value.href);
+  if (!text && !href && point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
+    const expr = `(${remoteLinkAtPoint.toString()})(${Number(point.x)},${Number(point.y)})`;
+    const hit = popupEvaluate
+      ? await popupEvaluate(expr)
+      : (await send("Runtime.evaluate", { expression: expr, returnByValue: true }))?.result?.value;
+    href = clipClipboardText(hit);
+  }
+  return { text, href };
+}
+
+async function deleteRemoteSelection(popupEvaluate, send) {
+  if (popupEvaluate) {
+    await popupEvaluate(DELETE_SELECTION_EXPRESSION);
+    return;
+  }
+  await send("Runtime.evaluate", { expression: DELETE_SELECTION_EXPRESSION, returnByValue: true });
+}
+
 const MODIFIER_ALT = 1;
 const MODIFIER_CTRL = 2;
 const MODIFIER_META = 4;
@@ -664,7 +905,8 @@ function dispatchInput(send, msg) {
       y: msg.y,
       button: msg.button || "none",
       buttons: msg.buttons || 0,
-      clickCount: msg.type === "mouseDown" || msg.type === "mouseUp" ? 1 : undefined,
+      clickCount: msg.type === "mouseDown" || msg.type === "mouseUp" ? (msg.clickCount || 1) : undefined,
+      pointerType: "mouse",
       deltaX: msg.deltaX,
       deltaY: msg.deltaY,
       modifiers,

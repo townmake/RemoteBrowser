@@ -78,7 +78,10 @@
   .stab .x { opacity: 0.5; font-size: 14px; padding: 0 2px; }
   .stab .x:hover { opacity: 1; color: #fff; }
   #stage { flex: 1; position: relative; background: var(--stage-bg); min-height: 0; }
-  #screen { display: none; width: 100%; height: 100%; object-fit: contain; outline: none; }
+  #screen {
+    display: none; width: 100%; height: 100%; object-fit: contain; outline: none;
+    touch-action: none; user-select: none; cursor: default;
+  }
       /* 隐藏的 IME 载体：真实输入框，持有焦点让操作端输入法（微软拼音等）能弹出
      候选词。键盘事件从它身上捕获；中文由 composition 合成后经 insert-text
      注入远程页面，英文/符号照常逐键转发。pointer-events:none 让它不拦截鼠标
@@ -166,6 +169,8 @@
         canvas.width = w;
         canvas.height = h;
       }
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
       ctx.drawImage(frameImg, 0, 0, canvas.width, canvas.height);
     };
 
@@ -248,6 +253,11 @@
       };
       socket.onmessage = (ev) => {
         const msg = JSON.parse(ev.data);
+        if (msg.type === "clipboard-text") {
+          const text = msg.text || msg.href || "";
+          if (text) writeLocalClipboard(text);
+          return;
+        }
         if (htmlSelect.handleMessage(msg) || remoteDialogs.handleMessage(msg) || extPopup.handleMessage(msg)) return;
         if (msg.type === "frame") frameImg.src = "data:image/jpeg;base64," + msg.data;
         if (msg.type === "navigated" && document.activeElement !== addressInput) {
@@ -358,36 +368,23 @@
       return { alt: e.altKey, ctrl: e.ctrlKey, meta: e.metaKey, shift: e.shiftKey };
     }
     function remoteCoords(e) {
-      const scaleX = canvas.width / canvas.clientWidth;
-      const scaleY = canvas.height / canvas.clientHeight;
-      return { x: e.offsetX * scaleX, y: e.offsetY * scaleY };
+      const rect = canvas.getBoundingClientRect();
+      return { x: e.clientX - rect.left, y: e.clientY - rect.top };
     }
-        const BUTTON_NAMES = ["left", "middle", "right"];
-    canvas.addEventListener("mousedown", (e) => {
-      // 焦点给到隐藏 IME 载体：键盘事件从它捕获，操作端输入法可正常工作。
-      // 点击坐标照常转发给远程（让远程输入框获得焦点，insertText 才能落到它）。
-      if (document.activeElement !== ime) ime.focus();
-      const { x, y } = remoteCoords(e);
-      sendInput({ type: "mouseDown", x, y, button: BUTTON_NAMES[e.button] || "left", buttons: e.buttons, modifiers: modifiersOf(e) });
-    });
-    canvas.addEventListener("mouseup", (e) => {
-      const { x, y } = remoteCoords(e);
-      sendInput({ type: "mouseUp", x, y, button: BUTTON_NAMES[e.button] || "left", buttons: e.buttons, modifiers: modifiersOf(e) });
-    });
-    let lastMove = 0;
-    canvas.addEventListener("mousemove", (e) => {
-      const now = performance.now();
-      if (now - lastMove < 30) return;
-      lastMove = now;
-      const { x, y } = remoteCoords(e);
-      sendInput({ type: "mouseMove", x, y, buttons: e.buttons, modifiers: modifiersOf(e) });
-    });
     canvas.addEventListener("wheel", (e) => {
       e.preventDefault();
       const { x, y } = remoteCoords(e);
       sendInput({ type: "wheel", x, y, deltaX: e.deltaX, deltaY: e.deltaY, modifiers: modifiersOf(e) });
     }, { passive: false });
     canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    installRemotePointer({
+      canvas,
+      sendEvent: sendInput,
+      onPointerDown() {
+        if (document.activeElement !== ime) ime.focus();
+      },
+    });
 
         const SPECIAL_TEXT = { Enter: "\r", Tab: "\t" };
     function keyMsg(type, e) {
@@ -406,13 +403,33 @@
       if ((type === "keyDown" || type === "keyUp") && (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "v") {
         return;
       }
+      // Ctrl+L：聚焦本机地址栏并全选，便于复制当前页链接。
+      if (type === "keyDown" && (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "l") {
+        e.preventDefault();
+        addressInput.focus();
+        addressInput.select();
+        return;
+      }
+      // Ctrl+C / Ctrl+X：读取远程选区，写入操作端本机剪贴板（不要转发到服务器）。
+      const chord = remoteClipboardChord(e);
+      if (chord) {
+        e.preventDefault();
+        if (type === "keyDown") sendNav({ type: "copy-selection", where: "page", cut: chord === "cut" });
+        return;
+      }
       if (document.activeElement !== ime) ime.focus();
       e.preventDefault();
       sendInput(keyMsg(type, e));
     }
     ime.addEventListener("keydown", (e) => handleImeKey("keyDown", e));
     ime.addEventListener("keyup", (e) => handleImeKey("keyUp", e));
-    ime.addEventListener("blur", () => { if (!composing) ime.focus(); });
+    ime.addEventListener("blur", () => {
+      if (composing) return;
+      requestAnimationFrame(() => {
+        const ae = document.activeElement;
+        if (!ae || ae === document.body || ae === document.documentElement || ae === canvas) ime.focus();
+      });
+    });
     ime.addEventListener("compositionstart", () => { composing = true; });
     ime.addEventListener("compositionend", (e) => {
       const text = e.data || "";
@@ -433,12 +450,22 @@
     // 并把焦点交还给 IME 载体以便后续组合输入。
     canvas.addEventListener("keydown", (e) => {
       if (composing) return;
+      const chord = remoteClipboardChord(e);
+      if (chord) {
+        e.preventDefault();
+        sendNav({ type: "copy-selection", where: "page", cut: chord === "cut" });
+        return;
+      }
       ime.focus();
       e.preventDefault();
       sendInput(keyMsg("keyDown", e));
     });
     canvas.addEventListener("keyup", (e) => {
       if (composing) return;
+      if (remoteClipboardChord(e)) {
+        e.preventDefault();
+        return;
+      }
       ime.focus();
       e.preventDefault();
       sendInput(keyMsg("keyUp", e));

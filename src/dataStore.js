@@ -1,4 +1,5 @@
 import { scryptSync, randomBytes, timingSafeEqual } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { dataDir } from "./paths.js";
@@ -41,6 +42,7 @@ function defaultConfig() {
       { username: "user3", passwordHash: hashPassword("user3"), seatId: "seat-3" },
     ],
     extensions: [],
+    display: { preset: "hd" },
   };
 }
 
@@ -63,6 +65,7 @@ export function loadConfig() {
   if (!cache.admin) cache.admin = defaultConfig().admin;
   if (!Array.isArray(cache.users)) cache.users = defaultConfig().users;
   if (!Array.isArray(cache.extensions)) cache.extensions = [];
+  cache.display = normalizeDisplay(cache.display);
   return cache;
 }
 
@@ -148,4 +151,39 @@ export function enabledExtensionPaths() {
   return loadConfig()
     .extensions.filter((e) => e.enabled && e.path)
     .map((e) => e.path);
+}
+
+export const displayEvents = new EventEmitter();
+
+export const DISPLAY_PRESETS = [
+  { id: "smooth", label: "流畅", hint: "省带宽，画面略糊，适合网络较差", quality: 70, scale: 1 },
+  { id: "standard", label: "标准", hint: "与原先默认接近，清晰度与流畅度平衡", quality: 80, scale: 1 },
+  { id: "hd", label: "高清", hint: "文字更清楚，适合局域网（推荐）", quality: 90, scale: 1.5 },
+  { id: "ultra", label: "超清", hint: "最清晰，流量和 CPU 占用最高", quality: 92, scale: 2 },
+];
+
+function normalizeDisplay(display) {
+  const id = display?.preset;
+  if (DISPLAY_PRESETS.some((p) => p.id === id)) return { preset: id };
+  return { preset: "hd" };
+}
+
+export function listDisplayPresets() {
+  return DISPLAY_PRESETS.map(({ id, label, hint, quality, scale }) => ({ id, label, hint, quality, scale }));
+}
+
+export function getDisplaySettings() {
+  const preset = DISPLAY_PRESETS.find((p) => p.id === loadConfig().display.preset) || DISPLAY_PRESETS[2];
+  return { id: preset.id, label: preset.label, hint: preset.hint, quality: preset.quality, scale: preset.scale };
+}
+
+export function setDisplayPreset(id) {
+  const preset = DISPLAY_PRESETS.find((p) => p.id === id);
+  if (!preset) throw new Error("无效的清晰度档位");
+  const cfg = loadConfig();
+  cfg.display = { preset: preset.id };
+  saveConfig(cfg);
+  const settings = getDisplaySettings();
+  displayEvents.emit("changed", settings);
+  return settings;
 }
