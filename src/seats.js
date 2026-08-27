@@ -7,6 +7,7 @@ import { getNewTabUrl } from "./profileUi.js";
 import { clearChoosersForOwner } from "./fileChooser.js";
 import { isExtensionPopupUrl } from "./extensions.js";
 import { openExtensionPopup, targetUrl } from "./extensionPopup.js";
+import { logAccess } from "./accessLog.js";
 
 export const SESSION_COOKIE = "br_session";
 export const SEAT_IDLE_CLOSE = 4003;
@@ -339,6 +340,13 @@ export async function restoreActiveSeats() {
 export async function retireSeat(seatId, { closeCode = 4001 } = {}) {
   if (!seatId || retiring.has(seatId)) return;
   retiring.add(seatId);
+  let username = "-";
+  for (const session of sessions.values()) {
+    if (session.seatId === seatId) {
+      username = session.username;
+      break;
+    }
+  }
   lastActivity.delete(seatId);
   pendingExtPopup.delete(seatId);
   seatPopup.delete(seatId);
@@ -362,6 +370,9 @@ export async function retireSeat(seatId, { closeCode = 4001 } = {}) {
   }
   for (const [token, session] of sessions) {
     if (session.seatId === seatId) sessions.delete(token);
+  }
+  if (closeCode === SEAT_IDLE_CLOSE) {
+    logAccess({ action: "超时退出", username, seatId, reason: "超过 30 分钟无操作" });
   }
   clearChoosersForOwner(seatId);
   try {

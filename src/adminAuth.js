@@ -21,7 +21,9 @@ export function adminLogin(username, password) {
 
 export function adminLogout(req) {
   const token = parseCookies(req.headers.cookie)[ADMIN_COOKIE];
+  const session = token ? sessions.get(token) : null;
   if (token) sessions.delete(token);
+  return session;
 }
 
 export function adminCookieHeader(token, { clear = false } = {}) {

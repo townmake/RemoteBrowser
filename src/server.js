@@ -19,6 +19,7 @@ import { adminFromRequest } from "./adminAuth.js";
 import { resetBrowserConnection } from "./cdpClient.js";
 import { bindExtensionsToChrome, setChromeRestarter } from "./extensions.js";
 import { loadConfig } from "./dataStore.js";
+import { startAccessLog } from "./accessLog.js";
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = "0.0.0.0";
@@ -30,6 +31,7 @@ const SEAT_CAST_RE = /^\/api\/seat\/screencast$/;
 // tel quel plutôt qu'une stack trace, qui n'apprendrait rien de plus.
 try {
   loadConfig();
+  startAccessLog();
   spawnChrome(await resolveChrome());
   await waitForChrome();
 } catch (err) {

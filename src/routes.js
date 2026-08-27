@@ -41,6 +41,7 @@ import {
 } from "./extensions.js";
 import { parseMultipartFile, parseMultipartForm, readRequestBuffer } from "./upload.js";
 import { applyChooserFiles } from "./fileChooser.js";
+import { logAccess } from "./accessLog.js";
 
 const PUBLIC_DIR = join(dirname(fileURLToPath(import.meta.url)), "public");
 
@@ -140,8 +141,18 @@ export async function handleAppRoute(req, res, pathname) {
 
   if (req.method === "POST" && pathname === "/api/login") {
     const { username, password } = await readBody(req);
-    const result = login(String(username || ""), String(password || ""));
-    if (!result) return sendJson(res, 401, { error: "账号或密码错误" });
+    const name = String(username || "");
+    const result = login(name, String(password || ""));
+    if (!result) {
+      logAccess({ action: "登录失败", username: name || "-", req, reason: "账号或密码错误" });
+      return sendJson(res, 401, { error: "账号或密码错误" });
+    }
+    logAccess({
+      action: "登录成功",
+      username: result.session.username,
+      seatId: result.session.seatId,
+      req,
+    });
     try {
       await acquireSeat(result.session.seatId);
     } catch (err) {
@@ -156,6 +167,14 @@ export async function handleAppRoute(req, res, pathname) {
 
   if (req.method === "POST" && pathname === "/api/logout") {
     const session = logout(req);
+    if (session) {
+      logAccess({
+        action: "退出",
+        username: session.username,
+        seatId: session.seatId,
+        req,
+      });
+    }
     if (session?.seatId) {
       try {
         await retireSeat(session.seatId);
@@ -184,8 +203,13 @@ export async function handleAppRoute(req, res, pathname) {
 
   if (req.method === "POST" && pathname === "/api/admin/login") {
     const { username, password } = await readBody(req);
-    const result = adminLogin(String(username || ""), String(password || ""));
-    if (!result) return sendJson(res, 401, { error: "账号或密码错误" });
+    const name = String(username || "");
+    const result = adminLogin(name, String(password || ""));
+    if (!result) {
+      logAccess({ action: "登录失败", role: "管理员", username: name || "-", req, reason: "账号或密码错误" });
+      return sendJson(res, 401, { error: "账号或密码错误" });
+    }
+    logAccess({ action: "登录成功", role: "管理员", username: result.session.username, req });
     res.writeHead(200, {
       "Content-Type": "application/json",
       "Set-Cookie": adminCookieHeader(result.token),
@@ -194,7 +218,8 @@ export async function handleAppRoute(req, res, pathname) {
   }
 
   if (req.method === "POST" && pathname === "/api/admin/logout") {
-    adminLogout(req);
+    const session = adminLogout(req);
+    if (session) logAccess({ action: "退出", role: "管理员", username: session.username, req });
     res.writeHead(200, {
       "Content-Type": "application/json",
       "Set-Cookie": adminCookieHeader("", { clear: true }),
@@ -243,6 +268,7 @@ export async function handleAppRoute(req, res, pathname) {
       const username = decodeURIComponent(userPatch[1]);
       const before = listUsersPublic().find((u) => u.username === username);
       deleteUser(username);
+      logAccess({ action: "账号删除退出", username, seatId: before?.seatId, req, reason: "管理员删除用户" });
       if (before) await retireSeat(before.seatId);
       return sendJson(res, 200, { ok: true });
     } catch (err) {
