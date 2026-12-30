@@ -5,8 +5,12 @@ services:
       - "3000:3000"
     environment:
       - PORT=3000
+      - CHROME_HEADLESS=1
+      - CHROME_USER_DATA_DIR=/data/chrome-profile
       - ACTIVATE_STEALTH_PLUGIN=true
+    volumes:
+      - ./data:/data
+    shm_size: "1gb"
     # Pour tester du HTTPS avec une CA locale (mkcert), décommenter et
     # ajuster le chemin vers ta CA (voir README.md) :
-    # volumes:
     #   - /path/to/rootCA.pem:/certs/extra-ca.pem:ro

@@ -1,11 +1,18 @@
 FROM node:22-bookworm-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends chromium ca-certificates libnss3-tools \
+    && apt-get install -y --no-install-recommends \
+      chromium \
+      ca-certificates \
+      libnss3-tools \
+      unzip \
+      fonts-liberation \
+      fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/*
 
 ENV CHROME_BIN=/usr/bin/chromium
 ENV CHROME_USER_DATA_DIR=/tmp/chrome-profile
+ENV CHROME_HEADLESS=1
 ENV PORT=3000
 
 WORKDIR /app

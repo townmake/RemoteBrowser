@@ -49,7 +49,31 @@ const NO_SANDBOX = process.env.CHROME_NO_SANDBOX
 // prod n'a pas été reproduit tel quel dans le sandbox de dev (screencast
 // headless throttlé sans vraie surface) — retirer le compositing software
 // forcé est le remède documenté et ne peut, au pire, qu'être neutre côté CPU.
-const HEADLESS = /^(1|true)$/i.test(process.env.CHROME_HEADLESS || "");
+function envFlag(name) {
+  const value = process.env[name];
+  if (value == null || value === "") return null;
+  if (/^(1|true|yes)$/i.test(value)) return true;
+  if (/^(0|false|no)$/i.test(value)) return false;
+  return null;
+}
+
+function hasLinuxDisplay() {
+  return Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
+}
+
+// CHROME_HEADLESS=1/0 可强制开关。未设置时：Linux 且没有 DISPLAY/WAYLAND_DISPLAY
+// （典型无桌面服务器、Docker）自动走无头，远程网页投屏仍然可用。
+function resolveHeadless() {
+  const explicit = envFlag("CHROME_HEADLESS");
+  if (explicit !== null) return explicit;
+  return platform() === "linux" && !hasLinuxDisplay();
+}
+
+const HEADLESS = resolveHeadless();
+
+export function isHeadless() {
+  return HEADLESS;
+}
 
 function chromeArgs() {
   const extensionPaths = enabledExtensionPaths().map((p) => p.replace(/\\/g, "/"));
@@ -64,6 +88,8 @@ function chromeArgs() {
     `--user-data-dir=${USER_DATA_DIR}`,
     "--enable-unsafe-swiftshader",
     "--window-size=1920,1080",
+    // 容器和部分 Linux 服务器的 /dev/shm 很小，Chrome 会因此崩溃。
+    ...(platform() === "linux" ? ["--disable-dev-shm-usage"] : []),
     // 多席位会同时投屏后台窗口：关掉后台节流/遮挡，否则被挡住的窗口不出画面。
     "--disable-backgrounding-occluded-windows",
     "--disable-renderer-backgrounding",
@@ -166,6 +192,15 @@ export function spawnChrome(chromePath) {
   mkdirSync(USER_DATA_DIR, { recursive: true });
   purgeStaleSingletonLock();
 
+  if (HEADLESS) {
+    const reason = envFlag("CHROME_HEADLESS") === true
+      ? "CHROME_HEADLESS=1"
+      : "Linux 未检测到 DISPLAY/WAYLAND_DISPLAY";
+    console.log(`Chrome 无头模式（${reason}）。远程网页访问仍然可用。`);
+  } else if (platform() === "linux" && !hasLinuxDisplay()) {
+    console.warn("Chrome 有界面模式已强制开启，但当前没有 DISPLAY。若启动失败，请改用 CHROME_HEADLESS=1 或 xvfb-run。");
+  }
+
   const proc = spawn(chromePath, chromeArgs(), { stdio: ["ignore", "pipe", "pipe"] });
   attachChromeProcess(proc, chromePath);
 
@@ -261,6 +296,11 @@ function explainChromeFailure(chromePath, code, stderrTail) {
     lines.push(
       "  Chrome's sandbox refused to start (common in containers and on hardened kernels).",
       "  Retry with CHROME_NO_SANDBOX=1 if you trust the pages you are going to open.",
+    );
+  } else if (platform() === "linux" && /cannot open display|no display|ozone/i.test(details)) {
+    lines.push(
+      "  No graphical display is available.",
+      "  Set CHROME_HEADLESS=1, or start the service with xvfb-run.",
     );
   }
 

@@ -88,8 +88,15 @@ function localizeName(dir, name) {
 }
 
 function isBundledChromePath(p) {
-  const n = String(p || "").replace(/\//g, "\\").toLowerCase();
-  return n.includes("\\application\\") && n.includes("\\resources\\");
+  const n = String(p || "").replace(/\\/g, "/").toLowerCase();
+  if (n.includes("/application/") && n.includes("/resources/")) return true;
+  return (
+    n.includes("/opt/google/chrome/") ||
+    n.includes("/usr/lib/chromium") ||
+    n.includes("/usr/lib/chromium-browser") ||
+    n.includes("/usr/share/chromium") ||
+    n.includes("/snap/chromium/")
+  );
 }
 
 export function listProfileExtensions() {

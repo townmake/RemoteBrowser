@@ -55,6 +55,10 @@ function systemCandidates() {
   }
   return [
     ...LINUX_NAMES.map((name) => which(name)).filter(Boolean),
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
     "/opt/google/chrome/chrome",
     "/snap/bin/chromium",
   ];

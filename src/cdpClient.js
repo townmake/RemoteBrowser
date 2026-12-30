@@ -1,7 +1,7 @@
 import puppeteerCore from "puppeteer-core";
 import { addExtra } from "puppeteer-extra";
 import StealthPlugin from "puppeteer-extra-plugin-stealth";
-import { CDP_BASE_URL, STEALTH_ENABLED } from "./chrome.js";
+import { CDP_BASE_URL, STEALTH_ENABLED, isHeadless } from "./chrome.js";
 
 // La plupart des évasions du plugin stealth s'accrochent à `onPageCreated`
 // (injection de script sur chaque nouveau document), ce qui fonctionne aussi
@@ -113,8 +113,15 @@ export async function activateTab(id) {
 
 export async function openTab(url, { newWindow = false } = {}) {
   const session = await getSession();
-  const { targetId } = await session.send("Target.createTarget", { url, newWindow });
-  return targetId;
+  try {
+    const { targetId } = await session.send("Target.createTarget", { url, newWindow });
+    return targetId;
+  } catch (err) {
+    // 无头模式下部分 Chrome 对 newWindow 支持不完整，退回普通新标签，席位仍可投屏。
+    if (!newWindow) throw err;
+    const { targetId } = await session.send("Target.createTarget", { url, newWindow: false });
+    return targetId;
+  }
 }
 
 export async function closeTab(id) {
@@ -127,9 +134,14 @@ export async function minimizeWindow(targetId) {
 }
 
 export async function setWindowBounds(targetId, bounds) {
-  const session = await getSession();
-  const { windowId } = await session.send("Browser.getWindowForTarget", { targetId });
-  await session.send("Browser.setWindowBounds", { windowId, bounds });
+  try {
+    const session = await getSession();
+    const { windowId } = await session.send("Browser.getWindowForTarget", { targetId });
+    await session.send("Browser.setWindowBounds", { windowId, bounds });
+  } catch (err) {
+    if (isHeadless()) return;
+    throw err;
+  }
 }
 
 export async function getTargetInfo(targetId) {

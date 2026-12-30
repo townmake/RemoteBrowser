@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { platform } from "node:os";
 import { basename, extname, join, relative, resolve } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { getBrowser } from "./cdpClient.js";
@@ -89,6 +90,14 @@ function unzip(zipPath, dest) {
     windowsHide: true,
   });
   if (tar.status === 0) return;
+
+  if (platform() !== "win32") {
+    const unzipBin = spawnSync("unzip", ["-o", zipPath, "-d", dest], { encoding: "utf8" });
+    if (unzipBin.status === 0) return;
+    const detail = [tar.stderr, tar.stdout, unzipBin.stderr, unzipBin.stdout].filter(Boolean).join("\n").trim();
+    throw new Error(detail || "解压失败。请安装 tar 或 unzip，并上传未打包扩展的 zip（根目录或子目录里要有 manifest.json）");
+  }
+
   const ps = spawnSync(
     "powershell.exe",
     [

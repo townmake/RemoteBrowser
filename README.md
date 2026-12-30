@@ -5,7 +5,8 @@ Protocol): a real tab bar, an embedded screen (canvas + `Page.startScreencast`,
 clicks/keyboard forwarded live), back/forward/reload/address bar, and a button
 to open full DevTools when advanced inspection is needed.
 
-Windows Server 2019 部署（环境安装、服务注册、共用插件）：见 [docs/deploy-windows-server-2019.md](docs/deploy-windows-server-2019.md)。
+Windows Server 2019 部署（环境安装、服务注册、共用插件）：见 [docs/deploy-windows-server-2019.md](docs/deploy-windows-server-2019.md)。  
+Linux 部署（无桌面自动无头、systemd、Docker）：见 [docs/deploy-linux.md](docs/deploy-linux.md)。
 
 Ships two ways: a **Docker image**, or a **single self-contained executable**
 with no runtime to install (see [Standalone binary](#standalone-binary-no-docker)).
@@ -17,7 +18,7 @@ prototyping: see `rfc/0001-remote-browser-control.md` in the
 
 ## Usage
 
-本私有仓库已关闭 GitHub Actions 自动构建。Windows Server 请用 `npm start`（见部署文档）。若本地要用 Docker：
+本私有仓库已关闭 GitHub Actions 自动构建。Windows Server 请用 `npm start`（见 Windows 部署文档）。Linux 无桌面服务器可直接 `./scripts/start-linux.sh` 或 Docker（见 Linux 部署文档）。若本地要用 Docker：
 
 ```bash
 docker run -p 3000:3000 ghcr.io/spuntodotnet/browser-remote:latest
@@ -39,6 +40,7 @@ Environment variables:
 | `PORT` | `3000` | Server listening port |
 | `CHROME_BIN` | auto (`/usr/bin/chromium` in the image) | Chrome/Chromium binary. Set it and it is used as-is — a wrong path is an error, never a silent fallback |
 | `CHROME_USER_DATA_DIR` | `/tmp/chrome-profile` in the image, per-OS data dir otherwise | Chrome profile |
+| `CHROME_HEADLESS` | auto | `1`/`true` 强制无头，`0`/`false` 强制有界面。未设置时，Linux 若没有 `DISPLAY`/`WAYLAND_DISPLAY` 会自动无头；远程网页访问仍然可用 |
 | `EXTRA_CA_CERT_PATH` | `/certs/extra-ca.pem` | See "Additional local CA" below |
 | `ACTIVATE_STEALTH_PLUGIN` | disabled | `true`/`1` to enable `puppeteer-extra-plugin-stealth` (anti-fingerprinting, see below) |
 | `AGENT_ENABLE_EVAL` | disabled | `true`/`1` to enable `POST /api/agent/eval` (arbitrary JS — see "Agent API") |
