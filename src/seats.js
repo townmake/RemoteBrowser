@@ -2,12 +2,16 @@ import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { CDP_BASE_URL } from "./chrome.js";
 import { closeTab, minimizeWindow, openTab, watchPageTargets, activateTab } from "./cdpClient.js";
-import { findUser, getSeatIds, verifyPassword } from "./dataStore.js";
+import { findUser, getSeatIds, verifyPassword, getHomeUrl } from "./dataStore.js";
 import { getNewTabUrl } from "./profileUi.js";
 import { clearChoosersForOwner } from "./fileChooser.js";
 import { isExtensionPopupUrl } from "./extensions.js";
 import { openExtensionPopup, targetUrl } from "./extensionPopup.js";
 import { logAccess } from "./accessLog.js";
+
+function startUrl() {
+  return getHomeUrl() || getNewTabUrl() || "about:blank";
+}
 
 export const SESSION_COOKIE = "br_session";
 export const SEAT_IDLE_CLOSE = 4003;
@@ -293,7 +297,7 @@ export async function acquireSeat(seatId) {
     return current;
   }
   await ensureKeeperWindow();
-  current = await openTab(getNewTabUrl() || "about:blank", { newWindow: true });
+  current = await openTab(startUrl(), { newWindow: true });
   ownedSet(seatId).add(current);
   seatToTab.set(seatId, current);
   touchSeat(seatId);
@@ -302,7 +306,7 @@ export async function acquireSeat(seatId) {
 }
 
 export async function openSeatHomeTab(seatId, openerTargetId) {
-  const url = getNewTabUrl() || "about:blank";
+  const url = startUrl();
   if (openerTargetId) {
     try {
       await activateTab(openerTargetId);

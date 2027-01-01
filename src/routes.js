@@ -30,6 +30,11 @@ import {
   listDisplayPresets,
   getDisplaySettings,
   setDisplayPreset,
+  listBookmarks,
+  getHomeUrl,
+  createBookmark,
+  updateBookmark,
+  deleteBookmark,
 } from "./dataStore.js";
 import {
   listInstalledExtensions,
@@ -197,8 +202,16 @@ export async function handleAppRoute(req, res, pathname) {
       username: session.username,
       seatId: session.seatId,
       tabs,
-      homeUrl: getSeatBrowserUi().homeUrl,
+      homeUrl: getHomeUrl() || getSeatBrowserUi().homeUrl,
+      bookmarks: listBookmarks(),
     });
+  }
+
+  if (req.method === "GET" && pathname === "/api/bookmarks") {
+    if (!sessionFromRequest(req) && !adminFromRequest(req)) {
+      return sendJson(res, 401, { error: "未登录" });
+    }
+    return sendJson(res, 200, { bookmarks: listBookmarks(), homeUrl: getHomeUrl() });
   }
 
   if (req.method === "POST" && pathname === "/api/admin/login") {
@@ -298,6 +311,44 @@ export async function handleAppRoute(req, res, pathname) {
       const { preset } = await readBody(req);
       const current = setDisplayPreset(preset);
       return sendJson(res, 200, { current, presets: listDisplayPresets() });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (req.method === "GET" && pathname === "/api/admin/bookmarks") {
+    if (!requireAdmin(req, res)) return;
+    return sendJson(res, 200, { bookmarks: listBookmarks() });
+  }
+
+  if (req.method === "POST" && pathname === "/api/admin/bookmarks") {
+    if (!requireAdmin(req, res)) return;
+    try {
+      const { name, url } = await readBody(req);
+      const bookmark = createBookmark(name, url);
+      return sendJson(res, 200, { bookmark, bookmarks: listBookmarks() });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  const bookmarkMatch = pathname.match(/^\/api\/admin\/bookmarks\/([^/]+)$/);
+  if (bookmarkMatch && req.method === "PATCH") {
+    if (!requireAdmin(req, res)) return;
+    try {
+      const body = await readBody(req);
+      const bookmark = updateBookmark(decodeURIComponent(bookmarkMatch[1]), body);
+      return sendJson(res, 200, { bookmark, bookmarks: listBookmarks() });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (bookmarkMatch && req.method === "DELETE") {
+    if (!requireAdmin(req, res)) return;
+    try {
+      deleteBookmark(decodeURIComponent(bookmarkMatch[1]));
+      return sendJson(res, 200, { bookmarks: listBookmarks() });
     } catch (err) {
       return sendJson(res, 400, { error: err.message });
     }

@@ -7,7 +7,7 @@ import { getNewTabUrl } from "./profileUi.js";
 import { seatEvents, listSeatTabs, selectSeatTab, seatOwnsTab, findSeatOwning, resolveSeatTab, touchSeat, openSeatExtensionPopup, openSeatHomeTab } from "./seats.js";
 import { registerFileChooser, cancelFileChooser, clearChoosersForOwner } from "./fileChooser.js";
 import { popupTabShimSource, inspectSelectSource, applySelectSource, POPUP_WIDTH, POPUP_HEIGHT } from "./extensionPopup.js";
-import { getDisplaySettings, displayEvents } from "./dataStore.js";
+import { getDisplaySettings, displayEvents, getHomeUrl } from "./dataStore.js";
 
 const CDP_WS_HOST = new URL(CDP_BASE_URL).host;
 
@@ -183,8 +183,12 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
     }, 200);
   }
 
+  function homeUrl() {
+    return getHomeUrl() || getNewTabUrl() || "";
+  }
+
   function goHome() {
-    const url = getNewTabUrl();
+    const url = homeUrl();
     if (url) sendRaw("Page.navigate", { url });
   }
 
@@ -625,7 +629,7 @@ export function attachScreencast(clientWs, initialTargetId, { seatId } = {}) {
       if (seatOwnsTab(seatId, msg.id)) closeTab(msg.id).catch(() => {});
     } else if (msg.type === "home") {
       touch();
-      const url = getNewTabUrl();
+      const url = homeUrl();
       if (seatId) {
         openSeatHomeTab(seatId, targetId).catch((err) => console.warn("open home tab:", err.message));
       } else if (url) {

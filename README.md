@@ -18,7 +18,7 @@ prototyping: see `rfc/0001-remote-browser-control.md` in the
 
 ## Usage
 
-本私有仓库已关闭 GitHub Actions 自动构建。Windows Server 请用 `npm start`（见 Windows 部署文档）。Linux 无桌面服务器可直接 `./scripts/start-linux.sh` 或 Docker（见 Linux 部署文档）。若本地要用 Docker：
+本私有仓库已关闭 GitHub Actions 自动构建。Windows 本地可双击 `启动.bat`，或使用 `npm start`（见 Windows 部署文档）。Linux 无桌面服务器可直接 `./scripts/start-linux.sh` 或 Docker（见 Linux 部署文档）。若本地要用 Docker：
 
 ```bash
 docker run -p 3000:3000 ghcr.io/spuntodotnet/browser-remote:latest

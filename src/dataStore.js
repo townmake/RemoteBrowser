@@ -5,6 +5,8 @@ import { dirname, join } from "node:path";
 import { dataDir } from "./paths.js";
 
 const MAX_USERS = 6;
+const MAX_BOOKMARKS = 30;
+const MAX_BOOKMARK_NAME = 40;
 
 export function appDataDir() {
   if (process.env.CHROME_USER_DATA_DIR) {
@@ -43,7 +45,54 @@ function defaultConfig() {
     ],
     extensions: [],
     display: { preset: "hd" },
+    bookmarks: defaultBookmarks(),
   };
+}
+
+function defaultBookmarks() {
+  return [{ id: "bm-default-damai", name: "大麦数据", url: "https://www.damaishuju.com/" }];
+}
+
+function normalizeBookmarkUrl(raw) {
+  let url = String(raw || "").trim();
+  if (!url) throw new Error("请填写地址");
+  if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error("地址格式不正确");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("只支持 http/https 地址");
+  }
+  return parsed.toString();
+}
+
+function normalizeBookmarkName(raw) {
+  const name = String(raw || "").trim();
+  if (!name) throw new Error("请填写书签名称");
+  if (name.length > MAX_BOOKMARK_NAME) throw new Error(`书签名称最多 ${MAX_BOOKMARK_NAME} 个字`);
+  return name;
+}
+
+function normalizeBookmarks(list) {
+  if (!Array.isArray(list)) return defaultBookmarks();
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    try {
+      const name = normalizeBookmarkName(item?.name);
+      const url = normalizeBookmarkUrl(item?.url);
+      let id = String(item?.id || "").trim();
+      if (!id || seen.has(id)) id = randomBytes(6).toString("hex");
+      seen.add(id);
+      out.push({ id, name, url });
+    } catch {
+      // 跳过损坏条目，避免整份配置无法加载
+    }
+  }
+  return out;
 }
 
 let cache = null;
@@ -66,6 +115,12 @@ export function loadConfig() {
   if (!Array.isArray(cache.users)) cache.users = defaultConfig().users;
   if (!Array.isArray(cache.extensions)) cache.extensions = [];
   cache.display = normalizeDisplay(cache.display);
+  if (!Array.isArray(cache.bookmarks)) {
+    cache.bookmarks = defaultBookmarks();
+    saveConfig(cache);
+  } else {
+    cache.bookmarks = normalizeBookmarks(cache.bookmarks);
+  }
   return cache;
 }
 
@@ -186,4 +241,43 @@ export function setDisplayPreset(id) {
   const settings = getDisplaySettings();
   displayEvents.emit("changed", settings);
   return settings;
+}
+
+export function listBookmarks() {
+  return loadConfig().bookmarks.map(({ id, name, url }) => ({ id, name, url }));
+}
+
+export function getHomeUrl() {
+  return listBookmarks()[0]?.url || "";
+}
+
+export function createBookmark(name, url) {
+  const cfg = loadConfig();
+  if (cfg.bookmarks.length >= MAX_BOOKMARKS) throw new Error(`最多 ${MAX_BOOKMARKS} 个书签`);
+  const bookmark = {
+    id: randomBytes(6).toString("hex"),
+    name: normalizeBookmarkName(name),
+    url: normalizeBookmarkUrl(url),
+  };
+  cfg.bookmarks.push(bookmark);
+  saveConfig(cfg);
+  return bookmark;
+}
+
+export function updateBookmark(id, { name, url } = {}) {
+  const cfg = loadConfig();
+  const bookmark = cfg.bookmarks.find((item) => item.id === id);
+  if (!bookmark) throw new Error("书签不存在");
+  if (name !== undefined) bookmark.name = normalizeBookmarkName(name);
+  if (url !== undefined) bookmark.url = normalizeBookmarkUrl(url);
+  saveConfig(cfg);
+  return { id: bookmark.id, name: bookmark.name, url: bookmark.url };
+}
+
+export function deleteBookmark(id) {
+  const cfg = loadConfig();
+  const next = cfg.bookmarks.filter((item) => item.id !== id);
+  if (next.length === cfg.bookmarks.length) throw new Error("书签不存在");
+  cfg.bookmarks = next;
+  saveConfig(cfg);
 }

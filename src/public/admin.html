@@ -71,6 +71,7 @@
     <h1>管理后台</h1>
     <nav>
       <button data-tab="users" class="active">用户</button>
+      <button data-tab="bookmarks">书签</button>
       <button data-tab="display">显示</button>
       <button data-tab="exts">插件</button>
       <button data-tab="browser">远程浏览器</button>
@@ -102,6 +103,25 @@
           <button class="btn-primary" id="saveAdmin">保存</button>
         </div>
         <div id="adminMsg"></div>
+      </div>
+    </section>
+    <section id="bookmarks">
+      <div class="card">
+        <h2>席位书签</h2>
+        <p class="hint">
+          书签显示在每个席位页地址栏下方，点击后在当前窗口打开。列表第一项同时作为主页：用户登录或点开新窗口时会先进入该地址。
+          保存后已登录的席位刷新页面即可看到最新书签。
+        </p>
+        <table>
+          <thead><tr><th>名称</th><th>地址</th><th></th></tr></thead>
+          <tbody id="bookmarkRows"></tbody>
+        </table>
+        <div class="row">
+          <input id="newBookmarkName" placeholder="名称，例如 大麦数据" />
+          <input id="newBookmarkUrl" placeholder="https://www.damaishuju.com/" style="min-width:260px;flex:1" />
+          <button class="btn-primary" id="addBookmark">添加书签</button>
+        </div>
+        <div id="bookmarkMsg"></div>
       </div>
     </section>
     <section id="display">
@@ -144,6 +164,7 @@
     const adminMsg = $("adminMsg");
     const extMsg = $("extMsg");
     const displayMsg = $("displayMsg");
+    const bookmarkMsg = $("bookmarkMsg");
 
     function setMsg(el, text, ok) {
       el.className = ok ? "ok" : "err";
@@ -254,6 +275,67 @@
       }
     });
 
+    async function loadBookmarks() {
+      const { bookmarks } = await api("/api/admin/bookmarks");
+      $("bookmarkRows").innerHTML = bookmarks.length ? bookmarks.map((b, i) => `
+        <tr>
+          <td>
+            <input data-bm-name="${escapeHtml(b.id)}" value="${escapeHtml(b.name)}" />
+            ${i === 0 ? '<div class="muted">主页</div>' : ""}
+          </td>
+          <td><input data-bm-url="${escapeHtml(b.id)}" value="${escapeHtml(b.url)}" style="width:100%" /></td>
+          <td>
+            <button data-bm-save="${escapeHtml(b.id)}">保存</button>
+            <button class="btn-danger" data-bm-del="${escapeHtml(b.id)}">删除</button>
+          </td>
+        </tr>`).join("") : `<tr><td colspan="3" class="muted">还没有书签</td></tr>`;
+    }
+
+    $("bookmarkRows").addEventListener("click", async (e) => {
+      const save = e.target.dataset.bmSave;
+      const del = e.target.dataset.bmDel;
+      try {
+        if (save) {
+          const name = document.querySelector(`[data-bm-name="${CSS.escape(save)}"]`).value;
+          const url = document.querySelector(`[data-bm-url="${CSS.escape(save)}"]`).value;
+          await api(`/api/admin/bookmarks/${encodeURIComponent(save)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name, url }),
+          });
+          setMsg(bookmarkMsg, "书签已保存", true);
+          await loadBookmarks();
+        }
+        if (del) {
+          if (!confirm("删除该书签？")) return;
+          await api(`/api/admin/bookmarks/${encodeURIComponent(del)}`, { method: "DELETE" });
+          setMsg(bookmarkMsg, "已删除书签", true);
+          await loadBookmarks();
+        }
+      } catch (ex) {
+        setMsg(bookmarkMsg, ex.message);
+      }
+    });
+
+    $("addBookmark").addEventListener("click", async () => {
+      try {
+        await api("/api/admin/bookmarks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: $("newBookmarkName").value.trim(),
+            url: $("newBookmarkUrl").value.trim(),
+          }),
+        });
+        $("newBookmarkName").value = "";
+        $("newBookmarkUrl").value = "";
+        setMsg(bookmarkMsg, "已添加书签", true);
+        await loadBookmarks();
+      } catch (ex) {
+        setMsg(bookmarkMsg, ex.message);
+      }
+    });
+
     function renderDisplay(data) {
       const current = data.current?.id;
       $("displayPresets").innerHTML = (data.presets || []).map((p) => `
@@ -351,6 +433,7 @@
       try {
         await loadMe();
         await loadUsers();
+        await loadBookmarks();
         await loadDisplay();
         await loadExts();
       } catch (ex) {

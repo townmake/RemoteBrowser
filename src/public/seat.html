@@ -43,12 +43,25 @@
     flex: 1; min-width: 0; height: 36px; padding: 0 12px;
     border: 0; border-radius: 8px; background: #2c2c2e; color: var(--bar-fg); font-size: 14px;
   }
-  #logout, #home-btn {
+  #logout {
     border: 0; background: transparent; color: var(--bar-fg-dim);
     font-size: 13px; cursor: pointer; white-space: nowrap;
     padding: 6px 10px; border-radius: 8px;
   }
-  #home-btn:hover, #logout:hover { background: #2c2c2e; color: var(--bar-fg); }
+  #logout:hover { background: #2c2c2e; color: var(--bar-fg); }
+  #bookmarks {
+    display: none; align-items: center; gap: 6px;
+    padding: 0 12px 8px; background: var(--bar-bg);
+    overflow-x: auto; flex: none;
+  }
+  #bookmarks.visible { display: flex; }
+  #bookmarks button {
+    border: 0; background: #2c2c2e; color: var(--bar-fg);
+    font-size: 12px; padding: 5px 10px; border-radius: 999px;
+    cursor: pointer; white-space: nowrap;
+  }
+  #bookmarks button:hover { background: #3a3a3c; }
+  #bookmarks button.active { background: #1d4ed8; color: #fff; }
   #exts { display: flex; align-items: center; gap: 4px; flex: none; }
   #exts button {
     width: 32px; height: 32px; padding: 4px; border: 0; border-radius: 8px;
@@ -123,9 +136,9 @@
       <input type="text" id="address" placeholder="输入地址" autocomplete="off" disabled />
     </div>
     <div id="exts"></div>
-    <button id="home-btn" type="button" title="主页">主页</button>
     <button id="logout" type="button">退出</button>
   </div>
+  <div id="bookmarks"></div>
   <div id="tabbar"></div>
   <div id="stage">
     <div id="empty">未连接到席位</div>
@@ -146,7 +159,10 @@
         const addressInput = document.getElementById("address");
     const whoEl = document.getElementById("who");
     const tabbar = document.getElementById("tabbar");
+    const bookmarksEl = document.getElementById("bookmarks");
     const extsEl = document.getElementById("exts");
+    let bookmarks = [];
+    let currentUrl = "";
     const ime = document.getElementById("br-ime");
     let composing = false;
 
@@ -202,12 +218,37 @@
 
     async function loadChromeUi() {
       try {
-        const res = await fetch("/api/extensions");
-        if (!res.ok) return;
-        const data = await res.json();
-        renderExts(data.extensions || []);
+        const [extRes, bmRes] = await Promise.all([fetch("/api/extensions"), fetch("/api/bookmarks")]);
+        if (extRes.ok) {
+          const data = await extRes.json();
+          renderExts(data.extensions || []);
+        }
+        if (bmRes.ok) {
+          const data = await bmRes.json();
+          bookmarks = data.bookmarks || [];
+          renderBookmarks();
+        }
       } catch {
         // ignore
+      }
+    }
+
+    function renderBookmarks() {
+      bookmarksEl.innerHTML = "";
+      bookmarksEl.classList.toggle("visible", bookmarks.length > 0);
+      for (const item of bookmarks) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = item.name;
+        btn.title = item.url;
+        if (currentUrl && (currentUrl === item.url || currentUrl.replace(/\/$/, "") === item.url.replace(/\/$/, ""))) {
+          btn.classList.add("active");
+        }
+        btn.addEventListener("click", () => {
+          sendNav({ type: "navigate", url: item.url });
+          canvas.focus();
+        });
+        bookmarksEl.appendChild(btn);
       }
     }
 
@@ -260,11 +301,14 @@
         }
         if (htmlSelect.handleMessage(msg) || remoteDialogs.handleMessage(msg) || extPopup.handleMessage(msg)) return;
         if (msg.type === "frame") frameImg.src = "data:image/jpeg;base64," + msg.data;
-        if (msg.type === "navigated" && document.activeElement !== addressInput) {
+        if (msg.type === "navigated") {
           const url = msg.url || "";
-          addressInput.value = !url || url === "about:blank" || url.startsWith("chrome-extension://") ? "" : url;
-          if (url.startsWith("chrome-extension://") && url.includes("newtab")) addressInput.placeholder = "主页";
-          else addressInput.placeholder = "输入地址";
+          currentUrl = url;
+          renderBookmarks();
+          if (document.activeElement !== addressInput) {
+            addressInput.value = !url || url === "about:blank" || url.startsWith("chrome-extension://") ? "" : url;
+            addressInput.placeholder = "输入地址";
+          }
         }
         if (msg.type === "tabs") renderTabs(msg.tabs || [], msg.currentId);
       };
@@ -334,10 +378,6 @@
       canvas.focus();
     });
 
-    document.getElementById("home-btn").addEventListener("click", () => {
-      sendNav({ type: "home" });
-      canvas.focus();
-    });
     document.getElementById("logout").addEventListener("click", async () => {
       stopReconnect = true;
       await fetch("/api/logout", { method: "POST" });

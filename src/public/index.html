@@ -159,6 +159,18 @@
     outline: none;
   }
   #address:focus { border-color: var(--accent); background: #000000; }
+  #bookmarks {
+    display: none; align-items: center; gap: 6px;
+    padding: 0 10px 8px; background: var(--tab-active);
+    overflow-x: auto; flex: none;
+  }
+  #bookmarks.visible { display: flex; }
+  #bookmarks button {
+    border: 0; background: #0000002e; color: var(--bar-fg);
+    font-size: 12px; padding: 5px 10px; border-radius: 999px;
+    cursor: pointer; white-space: nowrap;
+  }
+  #bookmarks button:hover { background: #ffffff1a; }
 
   /* Zone de rendu + panneau DevTools, empilés verticalement */
   #workspace {
@@ -266,6 +278,7 @@
       <span>DevTools</span>
     </button>
   </div>
+  <div id="bookmarks"></div>
   <div id="workspace">
     <div id="stage">
       <div id="empty" style="display:none">Aucun onglet — cliquez sur + pour en ouvrir un.</div>
@@ -291,7 +304,9 @@
     const forwardBtn = document.getElementById("forward-btn");
     const reloadBtn = document.getElementById("reload-btn");
     const addressInput = document.getElementById("address");
+    const bookmarksEl = document.getElementById("bookmarks");
     const extsEl = document.getElementById("exts");
+    let bookmarks = [];
     const devtoolsBtn = document.getElementById("devtools-btn");
     const workspace = document.getElementById("workspace");
     const devtoolsHandle = document.getElementById("devtools-handle");
@@ -440,12 +455,34 @@
 
     async function loadChromeUi() {
       try {
-        const res = await fetch("/api/extensions");
-        if (!res.ok) return;
-        const data = await res.json();
-        renderExts(data.extensions || []);
+        const [extRes, bmRes] = await Promise.all([fetch("/api/extensions"), fetch("/api/bookmarks")]);
+        if (extRes.ok) {
+          const data = await extRes.json();
+          renderExts(data.extensions || []);
+        }
+        if (bmRes.ok) {
+          const data = await bmRes.json();
+          bookmarks = data.bookmarks || [];
+          renderBookmarks();
+        }
       } catch {
         // ignore
+      }
+    }
+
+    function renderBookmarks() {
+      bookmarksEl.innerHTML = "";
+      bookmarksEl.classList.toggle("visible", bookmarks.length > 0);
+      for (const item of bookmarks) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = item.name;
+        btn.title = item.url;
+        btn.addEventListener("click", () => {
+          sendNav({ type: "navigate", url: item.url });
+          canvas.focus();
+        });
+        bookmarksEl.appendChild(btn);
       }
     }
 
